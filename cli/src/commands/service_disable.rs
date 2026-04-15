@@ -1,17 +1,48 @@
 use anyhow::Result;
+use super::is_brew_install;
 #[cfg(target_os = "macos")]
 use dialoguer::Confirm;
 
 pub async fn execute() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        uninstall_launchd_service().await
+        if is_brew_install() {
+            uninstall_brew_service()
+        } else {
+            uninstall_launchd_service().await
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         anyhow::bail!("Service uninstallation is only supported on macOS");
     }
+}
+
+/// 通过 Homebrew 停止并移除服务
+fn uninstall_brew_service() -> Result<()> {
+    println!("检测到 Homebrew 安装，使用 brew services 管理服务...");
+
+    let output = std::process::Command::new("brew")
+        .args(["services", "stop", "securefox"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("执行 brew services 失败: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // 服务未运行不算错误
+        if !stderr.contains("not running") && !stderr.contains("could not find") {
+            eprintln!("警告: brew services stop 失败: {}", stderr);
+        }
+    }
+
+    println!();
+    println!("✓ 服务已停止");
+    println!();
+    println!("如需完全卸载，请运行:");
+    println!("  brew uninstall securefox");
+
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

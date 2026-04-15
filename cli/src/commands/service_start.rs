@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use super::is_brew_install;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -9,6 +10,11 @@ pub async fn execute(
     port: u16,
     timeout: u64,
 ) -> Result<()> {
+    // Homebrew 安装时委托 brew services
+    if is_brew_install() {
+        return start_brew_service();
+    }
+
     let vault_path = vault_path.ok_or_else(|| anyhow::anyhow!("Vault path not specified"))?;
 
     // Ensure vault directory exists
@@ -133,4 +139,22 @@ fn is_port_in_use(port: u16) -> bool {
         // For Windows, use netstat
         false
     }
+}
+
+/// 通过 Homebrew 启动服务
+fn start_brew_service() -> Result<()> {
+    println!("检测到 Homebrew 安装，使用 brew services 管理服务...");
+
+    let output = Command::new("brew")
+        .args(["services", "start", "securefox"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("执行 brew services 失败: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("brew services start 失败: {}", stderr);
+    }
+
+    println!("✓ 服务已通过 Homebrew 启动");
+    Ok(())
 }

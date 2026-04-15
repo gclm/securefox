@@ -29,3 +29,13 @@ pub mod service_run;
 pub mod service_start;
 pub mod service_status;
 pub mod service_stop;
+
+/// 检测当前 securefox 是否通过 Homebrew 安装
+pub fn is_brew_install() -> bool {
+    std::env::current_exe()
+        .map(|p| {
+            let path = p.to_string_lossy();
+            path.contains("homebrew") || path.contains("Cellar")
+        })
+        .unwrap_or(false)
+}

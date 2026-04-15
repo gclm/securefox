@@ -1,17 +1,47 @@
 use anyhow::Result;
+use super::is_brew_install;
 #[cfg(target_os = "macos")]
 use dialoguer::Confirm;
 
 pub async fn execute() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        install_launchd_service().await
+        if is_brew_install() {
+            install_brew_service()
+        } else {
+            install_launchd_service().await
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         anyhow::bail!("Service installation is only supported on macOS");
     }
+}
+
+/// 通过 Homebrew 注册并启动服务
+fn install_brew_service() -> Result<()> {
+    println!("检测到 Homebrew 安装，使用 brew services 管理服务...");
+
+    let output = std::process::Command::new("brew")
+        .args(["services", "start", "securefox"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("执行 brew services 失败: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("brew services start 失败: {}", stderr);
+    }
+
+    println!();
+    println!("✓ 服务已通过 Homebrew 启动");
+    println!();
+    println!("管理命令:");
+    println!("  brew services info securefox     查看状态");
+    println!("  brew services restart securefox   重启服务");
+    println!("  brew services stop securefox      停止服务");
+
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

@@ -1,7 +1,13 @@
 use anyhow::{Context, Result};
+use super::is_brew_install;
 use std::fs;
 
 pub async fn execute() -> Result<()> {
+    // Homebrew 安装时委托 brew services
+    if is_brew_install() {
+        return stop_brew_service();
+    }
+
     let vault_path = dirs::home_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
         .join(".securefox");
@@ -61,5 +67,25 @@ pub async fn execute() -> Result<()> {
     // Clean up PID file
     fs::remove_file(&pid_file).context("Failed to remove PID file")?;
 
+    Ok(())
+}
+
+/// 通过 Homebrew 停止服务
+fn stop_brew_service() -> Result<()> {
+    println!("检测到 Homebrew 安装，使用 brew services 管理服务...");
+
+    let output = std::process::Command::new("brew")
+        .args(["services", "stop", "securefox"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("执行 brew services 失败: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains("not running") && !stderr.contains("could not find") {
+            anyhow::bail!("brew services stop 失败: {}", stderr);
+        }
+    }
+
+    println!("✓ 服务已通过 Homebrew 停止");
     Ok(())
 }

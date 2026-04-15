@@ -62,6 +62,11 @@ fmt:
 
 # Install to system path
 install: release
+	@if which securefox 2>/dev/null | grep -q homebrew; then \
+		echo "$(YELLOW)检测到 Homebrew 安装，请使用以下命令升级:$(NC)"; \
+		echo "  brew upgrade gclm/tap/securefox"; \
+		exit 1; \
+	fi
 	@echo ""
 	@echo "$(CYAN)Installing securefox to /usr/local/bin...$(NC)"
 	@sudo cp target/release/securefox /usr/local/bin/securefox
@@ -75,48 +80,59 @@ install: release
 
 # Uninstall from system path
 uninstall:
+	@if which securefox 2>/dev/null | grep -q homebrew; then \
+		echo "$(YELLOW)检测到 Homebrew 安装，请使用以下命令卸载:$(NC)"; \
+		echo "  brew uninstall securefox"; \
+		exit 1; \
+	fi
 	@echo "$(YELLOW)Uninstalling securefox...$(NC)"
 	@sudo rm -f /usr/local/bin/securefox
 	@echo "$(GREEN)✓ Uninstalled successfully!$(NC)"
 
 # Update local installation (one-command update)
-update: release
+update:
 	@echo ""
-	@echo "$(CYAN)Updating local securefox installation...$(NC)"
-	@# Check if securefox is installed
-	@if [ -f /usr/local/bin/securefox ]; then \
-		echo "$(YELLOW)Checking if service is running...$(NC)"; \
-		if launchctl list | grep -q club.gclmit.securefox; then \
-			echo "$(YELLOW)Stopping launchd service...$(NC)"; \
-			launchctl bootout gui/$$(id -u) ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || \
-			launchctl unload ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || true; \
-			sleep 1; \
-		else \
-			echo "$(YELLOW)Stopping manual service (if any)...$(NC)"; \
-			securefox service stop 2>/dev/null || true; \
-			sleep 1; \
-		fi; \
-	fi
-	@echo "$(CYAN)Installing new version...$(NC)"
-	@sudo cp target/release/securefox /usr/local/bin/securefox
-	@sudo chmod +x /usr/local/bin/securefox
-	@echo ""
-	@echo "$(GREEN)✓ Update completed!$(NC)"
-	@echo ""
-	@securefox version
-	@echo ""
-	@# Auto-restart launchd service if plist exists
-	@if [ -f ~/Library/LaunchAgents/club.gclmit.securefox.plist ]; then \
-		echo "$(CYAN)Restarting launchd service...$(NC)"; \
-		launchctl bootstrap gui/$$(id -u) ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || \
-		launchctl load ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || true; \
-		echo "$(GREEN)✓ Service restarted$(NC)"; \
+	@if which securefox 2>/dev/null | grep -q homebrew; then \
+		echo "$(CYAN)检测到 Homebrew 安装，使用 brew 升级...$(NC)"; \
+		brew upgrade gclm/tap/securefox 2>/dev/null || brew install gclm/tap/securefox; \
 		echo ""; \
-		echo "Check service status:"; \
-		echo "  securefox service status"; \
+		echo "$(GREEN)✓ Update completed!$(NC)"; \
 	else \
-		echo "To restart service:"; \
-		echo "  securefox service start"; \
+		$(MAKE) release; \
+		echo "$(CYAN)Updating local securefox installation...$(NC)"; \
+		if [ -f /usr/local/bin/securefox ]; then \
+			echo "$(YELLOW)Checking if service is running...$(NC)"; \
+			if launchctl list | grep -q club.gclmit.securefox; then \
+				echo "$(YELLOW)Stopping launchd service...$(NC)"; \
+				launchctl bootout gui/$$(id -u) ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || \
+				launchctl unload ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || true; \
+				sleep 1; \
+			else \
+				echo "$(YELLOW)Stopping manual service (if any)...$(NC)"; \
+				securefox service stop 2>/dev/null || true; \
+				sleep 1; \
+			fi; \
+		fi; \
+		echo "$(CYAN)Installing new version...$(NC)"; \
+		sudo cp target/release/securefox /usr/local/bin/securefox; \
+		sudo chmod +x /usr/local/bin/securefox; \
+		echo ""; \
+		echo "$(GREEN)✓ Update completed!$(NC)"; \
+		echo ""; \
+		securefox version; \
+		echo ""; \
+		if [ -f ~/Library/LaunchAgents/club.gclmit.securefox.plist ]; then \
+			echo "$(CYAN)Restarting launchd service...$(NC)"; \
+			launchctl bootstrap gui/$$(id -u) ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || \
+			launchctl load ~/Library/LaunchAgents/club.gclmit.securefox.plist 2>/dev/null || true; \
+			echo "$(GREEN)✓ Service restarted$(NC)"; \
+			echo ""; \
+			echo "Check service status:"; \
+			echo "  securefox service status"; \
+		else \
+			echo "To restart service:"; \
+			echo "  securefox service start"; \
+		fi; \
 	fi
 
 # Alias for update

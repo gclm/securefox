@@ -1,8 +1,14 @@
 use anyhow::Result;
+use super::is_brew_install;
 use colored::Colorize;
 use std::fs;
 
 pub async fn execute() -> Result<()> {
+    // Homebrew 安装时委托 brew services
+    if is_brew_install() {
+        return status_brew_service();
+    }
+
     let vault_path = dirs::home_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
         .join(".securefox");
@@ -130,4 +136,30 @@ fn get_binary_version(binary_path: &str) -> Result<String> {
         }
         _ => Ok("unknown".to_string()),
     }
+}
+
+/// 通过 Homebrew 查看服务状态
+fn status_brew_service() -> Result<()> {
+    println!("{}", "Service Status (Homebrew)".bold());
+    println!("───────────────────────────────────");
+
+    let output = std::process::Command::new("brew")
+        .args(["services", "info", "securefox"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("执行 brew services 失败: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        if stderr.contains("not running") || stderr.contains("could not find") {
+            println!("Status: {}", "Not running".yellow());
+        } else {
+            anyhow::bail!("brew services info 失败: {}", stderr);
+        }
+    } else {
+        print!("{}", stdout);
+    }
+
+    Ok(())
 }
