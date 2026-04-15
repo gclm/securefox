@@ -1,4 +1,4 @@
-.PHONY: build release install uninstall clean help check test fmt update upgrade version dev
+.PHONY: build release install uninstall clean help check test fmt update upgrade version dev publish-tag
 
 # Colors for output
 CYAN := \033[0;36m
@@ -146,3 +146,30 @@ clean:
 # Run from source (debug)
 run:
 	@cargo run --
+
+# Publish release: bump version, commit, tag, and push
+# Usage: make publish-tag VERSION=1.0.7
+publish-tag:
+ifndef VERSION
+	$(error VERSION is required. Usage: make publish-tag VERSION=1.0.7)
+endif
+	@echo "$(CYAN)Publishing v$(VERSION)...$(NC)"
+	@git diff --quiet || { echo "$(YELLOW)Warning: Uncommitted changes. Commit them first.$(NC)"; exit 1; }
+	@# Update Cargo.toml version
+	@sed -i '' 's/^version = ".*"/version = "$(VERSION)"/' Cargo.toml
+	@# Update extension package.json version
+	@sed -i '' 's/"version": ".*"/"version": "$(VERSION)"/' extension/package.json
+	@# Build to verify version
+	@cargo build --quiet
+	@# Commit
+	@git add Cargo.toml extension/package.json
+	@git commit -m "chore: bump version to $(VERSION)"
+	@# Create and push tag
+	@git tag -f v$(VERSION)
+	@git push origin main
+	@git push -f origin v$(VERSION)
+	@echo "$(GREEN)✓ v$(VERSION) published!$(NC)"
+	@echo ""
+	@echo "Next steps:"
+	@echo "  1. Wait for Release CI to create GitHub Release"
+	@echo "  2. Check: https://github.com/gclm/securefox/releases/tag/v$(VERSION)"
