@@ -130,27 +130,3 @@ export async function getSession(): Promise<Session | null> {
     return session;
 }
 
-/**
- * Refresh session token — 调用认证接口刷新后端 session
- * 注意：网络错误不清除 session（API 服务可能只是暂时不可用）
- */
-export async function refreshSession(): Promise<boolean> {
-    try {
-        const session = await getSession();
-        if (!session) return false;
-
-        // 调用认证接口（ping），后端会自动刷新 session
-        const ok = await ping();
-        if (!ok) {
-            // ping 返回 false 说明后端不可达，不清除 session
-            return false;
-        }
-
-        // 检查 vault 是否仍然解锁
-        const status = await getStatus();
-        return !status.locked;
-    } catch {
-        // 网络错误不清除 session
-        return false;
-    }
-}

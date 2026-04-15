@@ -8,53 +8,21 @@ export default defineBackground(() => {
     console.log('SecureFox background service started', {id: browser.runtime.id});
 
     const AUTO_LOCK_ALARM = 'securefox-auto-lock';
-
-    // Session keep-alive timer (for "lock on browser close" mode)
-    let keepAliveTimer: NodeJS.Timeout | null = null;
+    const KEEPALIVE_ALARM = 'securefox-keepalive';
 
     // Start session keep-alive mechanism (for "lock on browser close" mode)
+    // 使用 chrome.alarms 而非 setInterval，确保 service worker 休眠后仍能触发
     const startKeepAlive = async () => {
-        // Clear existing keep-alive timer
-        if (keepAliveTimer) {
-            clearInterval(keepAliveTimer);
-            keepAliveTimer = null;
-        }
-
-        console.log('Starting session keep-alive (heartbeat every 5 minutes)');
-
-        // Send heartbeat every 5 minutes via authenticated /api/ping endpoint
-        // This triggers the backend's session refresh via the auth middleware
-        keepAliveTimer = setInterval(async () => {
-            try {
-                const session = await authApi.getSession();
-                if (session && session.token) {
-                    // Authenticated endpoint — backend will refresh session
-                    const ok = await authApi.ping();
-                    if (ok) {
-                        console.log('Session keep-alive: heartbeat sent, session refreshed');
-                    } else {
-                        console.warn('Session keep-alive: ping failed, session may be invalid');
-                    }
-                } else {
-                    // No active session, stop keep-alive
-                    if (keepAliveTimer) {
-                        clearInterval(keepAliveTimer);
-                        keepAliveTimer = null;
-                    }
-                }
-            } catch (error) {
-                console.error('Session keep-alive failed:', error);
-            }
-        }, 5 * 60 * 1000); // Every 5 minutes
+        await chrome.alarms.clear(KEEPALIVE_ALARM);
+        console.log('Starting session keep-alive via chrome.alarms (every 5 minutes)');
+        await chrome.alarms.create(KEEPALIVE_ALARM, {
+            periodInMinutes: 5,
+        });
     };
 
     // Stop session keep-alive
-    const stopKeepAlive = () => {
-        if (keepAliveTimer) {
-            clearInterval(keepAliveTimer);
-            keepAliveTimer = null;
-            console.log('Session keep-alive stopped');
-        }
+    const stopKeepAlive = async () => {
+        await chrome.alarms.clear(KEEPALIVE_ALARM);
     };
 
     // Reset auto-lock alarm
@@ -68,13 +36,13 @@ export default defineBackground(() => {
         // -1 means lock on browser close, use keep-alive instead
         if (minutes === -1) {
             console.log('Auto-lock: Following browser close mode (using keep-alive)');
-            stopKeepAlive();
-            startKeepAlive();
+            await stopKeepAlive();
+            await startKeepAlive();
             return;
         }
 
         // Stop keep-alive when using timed auto-lock
-        stopKeepAlive();
+        await stopKeepAlive();
 
         // Set new alarm
         console.log(`Auto-lock alarm set for ${minutes} minutes`);
@@ -102,6 +70,26 @@ export default defineBackground(() => {
                 });
             } catch (error) {
                 console.error('Failed to process auto-lock alarm:', error);
+            }
+        }
+
+        // Keep-alive alarm: 刷新后端 session（替代 setInterval，SW 休眠后仍能触发）
+        if (alarm.name === KEEPALIVE_ALARM) {
+            try {
+                const session = await authApi.getSession();
+                if (session && session.token) {
+                    const ok = await authApi.ping();
+                    if (ok) {
+                        console.log('Keep-alive: session refreshed');
+                    } else {
+                        console.warn('Keep-alive: ping failed, session may be invalid');
+                    }
+                } else {
+                    // 无 session，停止心跳
+                    await stopKeepAlive();
+                }
+            } catch (error) {
+                console.error('Keep-alive failed:', error);
             }
         }
     });
@@ -197,7 +185,7 @@ export default defineBackground(() => {
                     case MESSAGE_TYPES.LOCK_VAULT:
                         await authApi.lock();
                         await chrome.alarms.clear(AUTO_LOCK_ALARM);
-                        stopKeepAlive();
+                        await stopKeepAlive();
                         await updateExtensionIcon(false);
                         sendResponse({success: true});
                         break;
@@ -389,7 +377,7 @@ export default defineBackground(() => {
 
                     case MESSAGE_TYPES.VAULT_LOCKED:
                         await chrome.alarms.clear(AUTO_LOCK_ALARM);
-                        stopKeepAlive();
+                        await stopKeepAlive();
                         await updateExtensionIcon(false);
                         break;
 

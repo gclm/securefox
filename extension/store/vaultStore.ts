@@ -96,6 +96,13 @@ const useVaultStore = create<VaultState>((set, get) => ({
         isLoading: false,
       });
     } catch (error: any) {
+      // 401 表示 session 已过期，401 拦截器已清 storage 并发 VAULT_LOCKED
+      // authStore 的 listener 会同步 isUnlocked=false，popup 将跳转到解锁页
+      if (error.status === 401) {
+        set({ items: [], isLoading: false, error: null });
+        return;
+      }
+
       set({
         error: error.message || 'Failed to load vault',
         isLoading: false,
