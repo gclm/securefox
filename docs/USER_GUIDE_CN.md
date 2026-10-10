@@ -784,7 +784,7 @@ MIT 或 Apache-2.0
 
 ## 贡献
 
-欢迎贡献！请查看 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+欢迎贡献！请查看 CONTRIBUTING.md。
 
 ---
 

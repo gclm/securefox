@@ -416,8 +416,8 @@ pnpm zip
 
 ## 📚 Documentation
 
-- [User Guide](docs/USER_GUIDE.md) - Comprehensive usage guide
-- [API Documentation](docs/API.md) - REST API reference
+- User Guide - Comprehensive usage guide
+- API Documentation - REST API reference
 - [Development Guide](docs/DEVELOPMENT.md) - Contributing guide
 - [Security Policy](SECURITY.md) - Security and vulnerability reporting
 - [Changelog](CHANGELOG.md) - Release history
