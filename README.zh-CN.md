@@ -416,17 +416,17 @@ pnpm zip
 
 ## 📚 文档
 
-- [用户指南](docs/USER_GUIDE.md) - 全面的使用指南
-- [API 文档](docs/API.md) - REST API 参考
+- 用户指南 - 全面的使用指南
+- API 文档 - REST API 参考
 - [开发指南](docs/DEVELOPMENT.md) - 贡献指南
-- [安全策略](SECURITY.md) - 安全和漏洞报告
-- [更新日志](CHANGELOG.md) - 发布历史
+- 安全策略 - 安全和漏洞报告
+- 更新日志 - 发布历史
 
 ---
 
 ## 🤝 贡献
 
-欢迎贡献！请先阅读我们的[贡献指南](CONTRIBUTING.md)。
+欢迎贡献！请先阅读我们的贡献指南。
 
 ### 贡献方式
 
@@ -448,7 +448,7 @@ pnpm zip
 
 ## 📝 许可证
 
-本项目采用 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件。
+本项目采用 MIT 许可证 - 详见 LICENSE 文件。
 
 ---
 
