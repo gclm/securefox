@@ -419,14 +419,14 @@ pnpm zip
 - User Guide - Comprehensive usage guide
 - API Documentation - REST API reference
 - [Development Guide](docs/DEVELOPMENT.md) - Contributing guide
-- [Security Policy](SECURITY.md) - Security and vulnerability reporting
-- [Changelog](CHANGELOG.md) - Release history
+- Security Policy - Security and vulnerability reporting
+- Changelog - Release history
 
 ---
 
 ## 🤝 Contributing
 
-Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md) first.
+Contributions are welcome! Please read our Contributing Guide first.
 
 ### Ways to Contribute
 
@@ -448,7 +448,7 @@ Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md)
 
 ## 📝 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the LICENSE file for details.
 
 ---
 
