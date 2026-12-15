@@ -39,6 +39,12 @@ grep -q '收藏' "$POPUP" || fail "favorites filter missing"
 grep -q '生成密码' "$POPUP" || fail "generator entry point missing"
 green "  fill button / history / favorites / generator present"
 
+# PLAN-002: the password health page and its entry point must reach the bundle.
+grep -q '密码健康' "$POPUP" || fail "health view missing from popup bundle"
+grep -q '已泄露' "$POPUP" || fail "health sections missing from popup bundle"
+grep -q '/api/audit' "$POPUP" || fail "audit endpoint call missing from popup bundle"
+green "  password health page present"
+
 # FR-08: filling must go through the native setter so frameworks observe the change.
 grep -q 'getOwnPropertyDescriptor(HTMLInputElement.prototype' "$CONTENT" \
   || fail "native value setter missing from content script"
