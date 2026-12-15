@@ -16,7 +16,13 @@ use securefox_core::storage::VaultStorage;
 
 use crate::output::{CliError, Output};
 
-const API_ADDR: &str = "127.0.0.1:8787";
+/// Loopback address of the local service. Overridable so tests and multi-instance
+/// setups can point the CLI at a service that is not on the default port.
+const DEFAULT_API_ADDR: &str = "127.0.0.1:8787";
+
+fn api_addr() -> String {
+    std::env::var("SECUREFOX_API_ADDR").unwrap_or_else(|_| DEFAULT_API_ADDR.to_string())
+}
 
 /// What the local service reports about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +55,7 @@ pub fn probe_service() -> ServiceInfo {
         vault_path: None,
     };
 
-    let addr: SocketAddr = match API_ADDR.parse() {
+    let addr: SocketAddr = match api_addr().parse() {
         Ok(addr) => addr,
         Err(_) => return down,
     };
@@ -63,7 +69,7 @@ pub fn probe_service() -> ServiceInfo {
 
     let request = format!(
         "GET /api/status HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        API_ADDR
+        api_addr()
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return down;
@@ -119,7 +125,7 @@ pub fn probe_service() -> ServiceInfo {
 /// only usable when the user passes `--session` / `SECUREFOX_SESSION`. Everything else
 /// falls back to telling them how to lock from the extension.
 pub fn request_lock(token: &str) -> Result<(), CliError> {
-    let addr: SocketAddr = API_ADDR.parse()
+    let addr: SocketAddr = api_addr().parse()
         .map_err(|_| CliError::new("invalid API address"))?;
 
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(|error| {
@@ -130,7 +136,8 @@ pub fn request_lock(token: &str) -> Result<(), CliError> {
 
     let request = format!(
         "POST /api/lock HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        API_ADDR, token
+        api_addr(),
+        token
     );
 
     stream
@@ -161,6 +168,17 @@ fn token_file() -> Result<PathBuf, CliError> {
         .ok_or_else(|| CliError::new("could not determine home directory"))?;
     Ok(home.join(".securefox").join("session")
 )}
+
+/// GET a JSON document through the local service. `None` when the service is down,
+/// the token was rejected, or the body is not JSON — callers fall back to local work.
+pub fn api_get_json(path: &str, token: &str) -> Option<serde_json::Value> {
+    let code = http("GET", path, Some(token), None).ok()?;
+    if code != 200 {
+        return None;
+    }
+    let body = LAST_BODY.with(|slot| slot.borrow().clone());
+    serde_json::from_str(&body).ok()
+}
 
 /// Read a stored token, treating a missing file as "not logged in".
 pub fn stored_token() -> Option<String> {
@@ -196,7 +214,7 @@ pub fn clear_token() {
 
 /// Minimal HTTP/1.1 helper over loopback: one request, one response.
 fn http(method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Result<u16, CliError> {
-    let addr: SocketAddr = API_ADDR
+    let addr: SocketAddr = api_addr()
         .parse()
         .map_err(|_| CliError::new("invalid API address"))?;
 
@@ -207,7 +225,7 @@ fn http(method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Re
     let body = body.unwrap_or("");
     let mut request = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        method, path, API_ADDR, body.len()
+        method, path, api_addr(), body.len()
     );
     if let Some(token) = token {
         request.push_str(&format!("Authorization: Bearer {}\r\n", token));

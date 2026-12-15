@@ -4,7 +4,8 @@
 //! parsing, output routing and exit codes are all exercised together.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
 
 use securefox_core::models::{Folder, Item, Vault};
 use securefox_core::storage::VaultStorage;
@@ -349,15 +350,15 @@ fn audit_offline_finds_reused_weak_stale_and_no2fa() {
     assert!(String::from_utf8_lossy(&out.stderr).trim().is_empty(), "stderr: {:?}", String::from_utf8_lossy(&out.stderr));
 
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
-    assert_eq!(json["breach_lookup"], "off");
+    assert_eq!(json["breachLookup"], "off");
     assert_eq!(json["scanned"], 5);
 
     let names = |key: &str| -> Vec<String> {
-        json[key].as_array().unwrap().iter().map(|f| f["item"].as_str().unwrap().to_string()).collect()
+        json[key].as_array().unwrap().iter().map(|f| f["itemName"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(names("weak"), vec!["WeakGoogle".to_string()], "weak classification");
     assert_eq!(names("stale"), vec!["OldBank".to_string()], "stale classification");
-    let mut no2fa = names("no_2fa");
+    let mut no2fa = names("no2fa");
     no2fa.sort();
     // github/gitlab/google are all high-value domains without TOTP.
     assert_eq!(no2fa, vec!["Site0", "Site1", "WeakGoogle"], "no2fa on high-value domains");
@@ -406,7 +407,7 @@ fn audit_breach_lookup_uses_real_k_anonymity() {
     }
     assert_eq!(out.status.code(), Some(1));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["breached"][0]["item"], "Leaked");
+    assert_eq!(json["breached"][0]["itemName"], "Leaked");
     assert!(json["breached"][0]["detail"].as_str().unwrap().contains("次泄露"));
 }
 
@@ -434,4 +435,85 @@ fn wrong_password_exits_with_auth_code() {
         .expect("run sfox");
 
     assert_eq!(output.status.code(), Some(4), "auth failure must be exit code 4");
+}
+/// Ask the OS for a free loopback port by binding to :0 and reading the assignment.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Block until the port accepts a TCP connection or the deadline passes.
+fn wait_for_port(port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("service on port {port} did not come up");
+}
+
+#[test]
+fn audit_prefers_the_service_when_a_token_exists() {
+    // Distinguishes the two paths: with a valid token the report comes from the
+    // service's in-memory vault, so deleting the on-disk vault must not matter.
+    let dir = tempdir();
+    let path = dir.path().to_path_buf();
+    let mut vault = Vault::new();
+    vault.add_item(Item::new_login("OnlyInService"));
+    if let Some(l) = vault.items[0].login.as_mut() {
+        l.password = Some("abc".into());
+    }
+    VaultStorage::with_path(path.join("vault.sf")).save(&vault, PASSWORD).unwrap();
+
+    let port = free_port();
+    let mut service = Command::new(bin());
+    service
+        .arg("--vault").arg(&path)
+        .args(["service", "run", "--port", &port.to_string(), "--timeout", "120"])
+        .env("SECUREFOX_PASSWORD", PASSWORD)
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    let mut service = service.spawn().expect("spawn service");
+    wait_for_port(port);
+
+    // `token_file()` resolves to $HOME/.securefox/session; point HOME at a scratch dir.
+    let fake_home = tempdir();
+    let token_file = fake_home.path().join(".securefox").join("session");
+
+    let login = Command::new(bin())
+        .arg("--vault").arg(&path)
+        .env("HOME", fake_home.path())
+        .env("SECUREFOX_API_ADDR", format!("127.0.0.1:{}", port))
+        .env("SECUREFOX_PASSWORD", PASSWORD)
+        .args(["login"])
+        .output()
+        .expect("login");
+    assert!(login.status.success(), "login failed: {}", String::from_utf8_lossy(&login.stderr));
+    assert!(token_file.exists(), "token file must be written");
+
+    std::fs::remove_file(path.join("vault.sf")).unwrap();
+
+    let out = Command::new(bin())
+        .arg("--vault").arg(&path)
+        .env("HOME", fake_home.path())
+        .env("SECUREFOX_API_ADDR", format!("127.0.0.1:{}", port))
+        .args(["audit", "--offline", "--format", "json"])
+        .output()
+        .expect("audit");
+
+    let _ = service.kill();
+    let _ = service.wait();
+
+    assert_eq!(out.status.code(), Some(1), "one weak finding: stderr={}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["scanned"], 1, "report came from the service, not the missing disk vault");
+    assert_eq!(json["weak"][0]["itemName"], "OnlyInService");
+}
+
+// Keep `Read` referenced: it is used by the service child in future streaming tests.
+#[allow(dead_code)]
+fn _read_all(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf)?;
+    Ok(buf)
 }
