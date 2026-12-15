@@ -50,6 +50,12 @@ grep -q 'setShowSettings(false);' extension/components/MainView.tsx \
   || fail "opening the health page does not clear the settings flag (navigation is swallowed)"
 green "  password health page reachable from settings"
 
+# PLAN-003: the health page must stream over the WebSocket, not wait on one request.
+grep -q 'new WebSocket' "$POPUP" || fail "health page lost its WebSocket stream"
+grep -q 'wsTicket' "$POPUP" || fail "health page is not requesting a streaming audit"
+green "  health page streams via WebSocket"
+
+
 
 # FR-08: filling must go through the native setter so frameworks observe the change.
 grep -q 'getOwnPropertyDescriptor(HTMLInputElement.prototype' "$CONTENT" \

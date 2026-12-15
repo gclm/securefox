@@ -262,3 +262,19 @@ export interface AuditOptions {
     only?: AuditCheck[];
     minAge?: number;
 }
+
+// Streaming audit (POST /api/audit + WS)
+export interface AuditStart {
+    taskId: string;
+    /** The four offline checks, ready to render immediately. */
+    offline: AuditReport;
+    /** One-shot ticket for `ws://…/ws?ticket=…`; 60s TTL, consumed on connect. */
+    wsTicket: string;
+}
+
+export type AuditWsEvent =
+    | { type: 'audit.started' }
+    | { type: 'progress'; done: number; total: number }
+    | { type: 'finding'; itemId: string; itemName: string; site: string; username: string; severity: AuditSeverity; kind: AuditCheck; detail: string }
+    | { type: 'audit.done'; report: AuditReport }
+    | { type: 'audit.error'; message: string };
