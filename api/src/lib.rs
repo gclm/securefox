@@ -141,6 +141,7 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
         .route("/items/:id", delete(handlers::items::delete_item))
         // TOTP routes
         .route("/items/:id/totp", get(handlers::totp::get_totp))
+        .route("/audit", get(handlers::audit::audit))
         // Generator routes
         .route(
             "/generate/password",

@@ -305,3 +305,99 @@ async fn resolving_without_a_conflict_is_rejected() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+// ---- audit (PLAN-002 T02) ----
+
+fn seed_audit_vault(dir: &Path) {
+    use securefox_core::models::{LoginData, LoginUri};
+    let mk = |name: &str, user: &str, pass: &str, uri: &str| {
+        let mut item = Item::new_login(name);
+        item.login = Some(LoginData {
+            username: Some(user.to_string()),
+            password: Some(pass.to_string()),
+            totp: None,
+            uris: Some(vec![LoginUri { uri: uri.to_string(), match_type: None }]),
+        });
+        item
+    };
+    let mut vault = Vault::new();
+    let reused = "{{SECRET_4vxfnqpm}}";
+    vault.add_item(mk("GitHub", "alice", reused, "https://github.com"));
+    vault.add_item(mk("GitLab", "alice", reused, "https://gitlab.com"));
+    vault.add_item(mk("Weak", "bob", "abc", "https://example.org"));
+    VaultStorage::with_path(dir.join("vault.sf"))
+        .save(&vault, PASSWORD)
+        .expect("seed audit vault");
+}
+
+#[tokio::test]
+async fn audit_requires_an_unlocked_session() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let router = app(dir.path());
+
+    let response = router
+        .oneshot(Request::builder().uri("/api/audit?offline=1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn audit_offline_reports_findings_without_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let router = app(dir.path());
+    let token = unlock(&router).await;
+
+    let response = router
+        .oneshot(authed("GET", "/api/audit?offline=1", &token, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+
+    assert_eq!(json["scanned"], 3);
+    assert_eq!(json["breachLookup"], "off");
+    assert_eq!(json["breached"].as_array().unwrap().len(), 0);
+    assert_eq!(json["reused"].as_array().unwrap().len(), 1);
+    assert_eq!(json["reused"][0]["count"], 2);
+    let weak_names: Vec<_> = json["weak"].as_array().unwrap().iter().map(|f| f["itemName"].as_str().unwrap()).collect();
+    assert_eq!(weak_names, vec!["Weak"]);
+    // github + gitlab are high-value domains without TOTP.
+    assert_eq!(json["no2fa"].as_array().unwrap().len(), 2);
+    assert_eq!(json["total"], 4);
+    // Field names are camelCase for the extension.
+    assert!(json["reused"][0]["members"][0].get("itemId").is_some());
+}
+
+#[tokio::test]
+async fn audit_only_filter_narrows_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let router = app(dir.path());
+    let token = unlock(&router).await;
+
+    let response = router
+        .oneshot(authed("GET", "/api/audit?offline=1&only=weak", &token, None))
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    assert_eq!(json["weak"].as_array().unwrap().len(), 1);
+    assert_eq!(json["reused"].as_array().unwrap().len(), 0);
+    assert_eq!(json["no2fa"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn audit_rejects_an_unknown_check() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let router = app(dir.path());
+    let token = unlock(&router).await;
+
+    let response = router
+        .oneshot(authed("GET", "/api/audit?offline=1&only=nonsense", &token, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

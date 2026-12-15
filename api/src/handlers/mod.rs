@@ -745,6 +745,60 @@ pub mod sync_impl {
 
 pub use sync_impl as sync;
 
+
+pub mod audit_impl {
+    use crate::{ApiError, AppState, Result};
+    use axum::extract::{Query, State};
+    use axum::Json;
+    use securefox_core::audit::{AuditOptions, AuditReport, Check, HibpLookup, NoLookup};
+    use serde::Deserialize;
+
+    #[derive(Deserialize, Default)]
+    pub struct AuditQuery {
+        /// `1` skips the network breach lookup.
+        pub offline: Option<String>,
+        /// Comma-separated subset, same vocabulary as the CLI.
+        pub only: Option<String>,
+        pub min_age: Option<u32>,
+    }
+
+    /// `GET /api/audit` — read-only password health report over the in-memory vault.
+    ///
+    /// The HIBP call is blocking HTTP, so the whole audit runs on a blocking thread
+    /// against a vault snapshot; the async runtime is never parked on the network.
+    pub async fn audit(
+        State(state): State<AppState>,
+        Query(query): Query<AuditQuery>,
+    ) -> Result<Json<AuditReport>> {
+        let vault = state.get_vault().ok_or(ApiError::Unauthorized)?;
+
+        let checks = match query.only.as_deref() {
+            None => securefox_core::audit::Check::ALL.to_vec(),
+            Some(spec) => {
+                Check::parse_many(spec)
+                    .ok_or_else(|| ApiError::BadRequest(format!("unknown check in {:?}", spec)))?
+            }
+        };
+        let offline = matches!(query.offline.as_deref(), Some("1" | "true"));
+
+        let options = AuditOptions { checks, offline, min_age_days: query.min_age.unwrap_or(365) };
+
+        let report = tokio::task::spawn_blocking(move || {
+            let report = if offline {
+                securefox_core::audit::run_audit(&vault, &options, &NoLookup)
+            } else {
+                securefox_core::audit::run_audit(&vault, &options, &HibpLookup::new())
+            };
+            report.map_err(|e| ApiError::Internal(format!("audit failed: {}", e)))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("audit task panicked: {}", e)))??;
+
+        Ok(Json(report))
+    }
+}
+
+pub use audit_impl as audit;
 pub mod totp {
     use crate::{models::TotpResponse, ApiError, AppState, Result};
     use axum::{
