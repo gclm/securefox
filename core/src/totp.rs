@@ -40,7 +40,6 @@ impl TotpConfig {
 
         let mut secret = None;
         let mut issuer = None;
-        let mut account = None;
         let mut algorithm = Algorithm::SHA1;
         let mut digits = 6usize;
         let mut period = 30u64;
@@ -76,14 +75,14 @@ impl TotpConfig {
             .and_then(|rest| rest.split_once('?').map(|(l, _)| l))
             .ok_or(Error::InvalidTotp)?;
         let label = percent_decode(label);
-        if let Some((i, a)) = label.split_once(':') {
+        let account = if let Some((i, a)) = label.split_once(':') {
             if issuer.is_none() {
                 issuer = Some(i.to_string());
             }
-            account = Some(a.to_string());
+            Some(a.to_string())
         } else {
-            account = Some(label);
-        }
+            Some(label)
+        };
 
         Ok((cleaned, issuer, account, algorithm, digits, period))
     }

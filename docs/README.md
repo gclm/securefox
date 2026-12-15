@@ -35,6 +35,7 @@ make test         # cargo test --workspace
 sfox login                  # 解锁服务并记住会话（之后命令免密）
 sfox logout                 # 锁定并忘记会话
 sfox status                 # 服务/锁/sync 一览
+sfox audit                  # 密码健康报告（--offline 跳过联网泄露查询）
 sfox item list              # 列表（--format json 供脚本）
 sfox item get <q> --field password --raw
 sfox sync status|run|pull|push|resolve|doctor

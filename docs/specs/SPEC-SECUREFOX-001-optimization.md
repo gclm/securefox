@@ -50,6 +50,10 @@ securefox (软链别名: sfox)
 ├── login                     解锁本地服务并把 token 存到 ~/.securefox/session（0600），之后命令免密
 ├── logout                    锁定本地服务并删除 token
 ├── status                    全局总览（服务状态、锁定态、同步态、条目/文件夹计数）
+├── audit                     密码健康报告（只读）：已泄露/重复使用/弱密码/长期未换/高价值站点无 2FA
+│     [--offline] [--only breached,reused,weak,stale,no2fa] [--min-age 365]
+│     有问题时退出码 1（与 grep 一致，便于 CI 门禁）；泄露查询走 HIBP k-anonymity，
+│     仅发送 SHA-1 前 5 位十六进制，密码与完整哈希不出本机
 ├── list
 │   ├── items   [query] [--search <q>] [-t|--type login|card|note|identity] [-f|--folder <name>] [--favorite]
 │   └── folders [--search <q>]

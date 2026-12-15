@@ -96,6 +96,9 @@ pub enum Command {
     /// Service, lock and sync state at a glance
     Status,
 
+    /// Audit password health (read-only; finds breached, reused, weak, stale, 2FA gaps)
+    Audit(AuditArgs),
+
     /// Generate a random password
     #[command(alias = "gen")]
     Generate(GenerateArgs),
@@ -132,6 +135,21 @@ pub enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    /// Skip the network breach lookup (only run offline checks)
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Comma-separated subset: breached,reused,weak,stale,no2fa
+    #[arg(long, value_name = "CHECKS")]
+    pub only: Option<String>,
+
+    /// Days without a password change before an item counts as stale
+    #[arg(long, default_value_t = 365)]
+    pub min_age: u32,
 }
 
 #[derive(Args, Debug)]
@@ -462,6 +480,7 @@ fn main() {
         Command::Login => commands::vault::login(&ctx),
         Command::Logout => commands::vault::logout(&ctx),
         Command::Status => commands::status::run(&ctx),
+        Command::Audit(args) => commands::audit::run(&ctx, args),
         Command::Generate(args) => commands::generate::run(&ctx, args),
         Command::Completion(args) => commands::completion::run(&ctx, args),
         Command::Vault { command } => commands::vault::run(&ctx, command),
@@ -474,7 +493,11 @@ fn main() {
     match result {
         Ok(()) => exit(ExitCode::Ok.code()),
         Err(error) => {
-            eprintln!("error: {}", error.message);
+            // An empty message means the command already printed its own report (audit
+            // uses this so the exit code can mean "findings present" without a stray line).
+            if !error.message.is_empty() {
+                eprintln!("error: {}", error.message);
+            }
             exit(error.exit.code());
         }
     }

@@ -52,12 +52,15 @@ dirs = "5.0"
 chrono = "0.4"
 ctrlc = "3.4"
 
+# `sfox audit`: SHA-1 for the k-anonymity breach lookup, blocking HTTP for the range call
+sha1 = "0.10"
+reqwest = { version = "0.11", features = ["json", "blocking"] }
+
 # Tray dependencies (macOS-specific)
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.11"
 tao = "0.25"
 muda = "0.11"
-reqwest = { version = "0.11", features = ["json"] }
 webbrowser = "0.8"
 cocoa = "0.25"
 users = "0.11"

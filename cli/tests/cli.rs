@@ -318,6 +318,99 @@ fn creating_non_login_without_json_is_refused() {
 }
 
 #[test]
+fn audit_offline_finds_reused_weak_stale_and_no2fa() {
+    let dir = tempdir();
+    let path = dir.path().to_path_buf();
+
+    let mut vault = Vault::new();
+    let mut stale_item = Item::new_login("OldBank");
+    if let Some(l) = stale_item.login.as_mut() {
+        l.password = Some("{{SECRET_iqvxmmjz}}$".into());
+    }
+    stale_item.revision_date = chrono::Utc::now() - chrono::Duration::days(800);
+    vault.add_item(stale_item);
+    VaultStorage::with_path(path.join("vault.sf")).save(&vault, PASSWORD).unwrap();
+
+    // Seed the rest through the CLI so the test exercises the real write path.
+    let reused = ["https://github.com", "https://gitlab.com"];
+    for (i, uri) in reused.iter().enumerate() {
+        let name = format!("Site{}", i);
+        let out = run(&path, &["item", "create", "--name", &name, "--username", "u", "--password", "Same-Pass-1!", "--url", uri]);
+        assert!(out.status.success(), "seed {}: {}", i, String::from_utf8_lossy(&out.stderr));
+    }
+    // Weak password on a high-value domain without TOTP.
+    run(&path, &["item", "create", "--name", "WeakGoogle", "--username", "w", "--password", "abc", "--url", "https://google.com"]);
+    // Strong, unique, fresh, with 2FA: must not appear.
+    run(&path, &["item", "create", "--name", "Healthy", "--username", "h", "--password", "Xk9!pQ2#mZ7$", "--url", "https://example.org", "--totp", "otpauth://totp/H:h?secret={{SECRET_l3fjpbqz}}"]);
+
+    let out = run(&path, &["audit", "--offline", "--format", "json"]);
+    // Findings present => exit 1; stderr stays empty because the failure is the report itself.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).trim().is_empty(), "stderr: {:?}", String::from_utf8_lossy(&out.stderr));
+
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(json["breach_lookup"], "off");
+    assert_eq!(json["scanned"], 5);
+
+    let names = |key: &str| -> Vec<String> {
+        json[key].as_array().unwrap().iter().map(|f| f["item"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(names("weak"), vec!["WeakGoogle".to_string()], "weak classification");
+    assert_eq!(names("stale"), vec!["OldBank".to_string()], "stale classification");
+    let mut no2fa = names("no_2fa");
+    no2fa.sort();
+    // github/gitlab/google are all high-value domains without TOTP.
+    assert_eq!(no2fa, vec!["Site0", "Site1", "WeakGoogle"], "no2fa on high-value domains");
+    assert_eq!(json["reused"].as_array().unwrap().len(), 1, "one reuse group");
+    assert_eq!(json["reused"][0]["count"], 2);
+
+    // The healthy item must not show up anywhere.
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(!raw.contains("\"Healthy\""), "healthy item leaked into findings");
+}
+
+#[test]
+fn audit_clean_vault_exits_zero() {
+    let dir = tempdir();
+    let path = dir.path().to_path_buf();
+    let mut vault = Vault::new();
+    vault.add_item(Item::new_login("Fine"));
+    if let Some(l) = vault.items[0].login.as_mut() {
+        l.password = Some("Zz8!yY7#xX6$".into());
+        l.uris = Some(vec![securefox_core::models::LoginUri { uri: "https://example.org".into(), match_type: None }]);
+    }
+    VaultStorage::with_path(path.join("vault.sf")).save(&vault, PASSWORD).unwrap();
+
+    let out = run(&path, &["audit", "--offline"]);
+    assert_eq!(out.status.code(), Some(0), "no findings must be exit 0");
+    assert!(stdout(&out).contains("未发现问题"));
+}
+
+#[test]
+fn audit_breach_lookup_uses_real_k_anonymity() {
+    // "password" is in every breach corpus. This hits the live API once.
+    let dir = tempdir();
+    let path = dir.path().to_path_buf();
+    let mut vault = Vault::new();
+    vault.add_item(Item::new_login("Leaked"));
+    if let Some(l) = vault.items[0].login.as_mut() {
+        l.password = Some("password".into());
+    }
+    VaultStorage::with_path(path.join("vault.sf")).save(&vault, PASSWORD).unwrap();
+
+    let out = run(&path, &["audit", "--only", "breached", "--format", "json"]);
+    if out.status.code() == Some(5) {
+        // No network in this environment; the lookup itself is covered by the unit test.
+        eprintln!("skipping: no network ({})", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["breached"][0]["item"], "Leaked");
+    assert!(json["breached"][0]["detail"].as_str().unwrap().contains("次泄露"));
+}
+
+#[test]
 fn raw_and_json_are_mutually_exclusive() {
     let dir = tempdir();
     let output = run(dir.path(), &["generate", "--raw", "--format", "json"]);
