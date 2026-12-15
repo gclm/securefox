@@ -5,6 +5,7 @@ import {useAuthStore, useUIStore, useVaultStore} from '@/store';
 import {EntryList} from '@/components/EntryList';
 import {SettingsView} from '@/components/SettingsView';
 import {AddItemModal} from '@/components/AddItemModal';
+import {HealthView} from '@/components/HealthView';
 import {LoginDetailView} from '@/components/LoginDetailView';
 import {NoteDetailView} from '@/components/NoteDetailView';
 import {CardDetailView} from '@/components/CardDetailView';
@@ -16,6 +17,7 @@ interface MainViewProps {
 
 export const MainView: React.FC<MainViewProps> = ({pendingAddItem, onPendingItemUsed}) => {
     const [showSettings, setShowSettings] = useState(false);
+    const [showHealth, setShowHealth] = useState(false);
 
     const {lock} = useAuthStore();
     const {
@@ -56,7 +58,11 @@ export const MainView: React.FC<MainViewProps> = ({pendingAddItem, onPendingItem
 
     // 如果显示设置页面，渲染设置视图
     if (showSettings) {
-        return <SettingsView onBack={() => setShowSettings(false)}/>;
+        return <SettingsView onBack={() => setShowSettings(false)} onOpenHealth={() => setShowHealth(true)}/>;
+    }
+
+    if (showHealth) {
+        return <HealthView onBack={() => setShowHealth(false)}/>;
     }
 
     // 如果显示详情页面

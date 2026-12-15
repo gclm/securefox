@@ -7,6 +7,7 @@ export const API_ENDPOINTS = {
     UNLOCK: '/api/unlock',
     LOCK: '/api/lock',
     STATUS: '/api/status',
+    AUDIT: '/api/audit',
     VERSION: '/api/version',
     ENTRIES: '/api/items',
     FOLDERS: '/api/folders',

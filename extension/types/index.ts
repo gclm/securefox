@@ -220,3 +220,45 @@ export interface Notification {
     message?: string;
     duration?: number;
 }
+// Audit (mirrors securefox_core::audit; camelCase)
+export type AuditCheck = 'breached' | 'reused' | 'weak' | 'stale' | 'no2fa';
+export type AuditSeverity = 'high' | 'medium' | 'low';
+
+export interface AuditFinding {
+    severity: AuditSeverity;
+    kind: AuditCheck;
+    itemId: string;
+    itemName: string;
+    site: string;
+    username: string;
+    detail: string;
+}
+
+export interface AuditReuseMember {
+    itemId: string;
+    itemName: string;
+    site: string;
+    username: string;
+}
+
+export interface AuditReuseGroup {
+    count: number;
+    members: AuditReuseMember[];
+}
+
+export interface AuditReport {
+    scanned: number;
+    total: number;
+    breached: AuditFinding[];
+    reused: AuditReuseGroup[];
+    weak: AuditFinding[];
+    stale: AuditFinding[];
+    no2fa: AuditFinding[];
+    breachLookup: 'off' | 'hibp-k-anonymity';
+}
+
+export interface AuditOptions {
+    offline?: boolean;
+    only?: AuditCheck[];
+    minAge?: number;
+}

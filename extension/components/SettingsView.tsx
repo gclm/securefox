@@ -16,7 +16,7 @@ import {
     Settings as SettingsIcon,
     Shield,
     Zap
-} from 'lucide-react';
+, Activity} from 'lucide-react';
 import {useAuthStore, useUIStore} from '@/store';
 import {AUTO_LOCK_OPTIONS} from '@/utils/constants';
 import {getVersion} from '@/lib/api';
@@ -27,6 +27,8 @@ import type {SyncStatusResponse} from '@/types';
 
 interface SettingsViewProps {
     onBack: () => void;
+    /** Opens the password health (audit) page. */
+    onOpenHealth?: () => void;
 }
 
 type SettingItem =
@@ -60,7 +62,7 @@ type SettingItem =
     onChange?: never;
 };
 
-export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenHealth}) => {
     const {
         autoLockMinutes,
         setAutoLockMinutes,
@@ -235,6 +237,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
                     action: async () => {
                         await lock();
                     }
+                },
+                {
+                    icon: Activity,
+                    label: '密码健康',
+                    description: '检查已泄露、重复使用、弱密码与 2FA 缺口',
+                    action: () => onOpenHealth?.()
                 },
                 {
                     icon: Shield,
