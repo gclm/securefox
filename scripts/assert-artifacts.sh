@@ -43,7 +43,13 @@ green "  fill button / history / favorites / generator present"
 grep -q '密码健康' "$POPUP" || fail "health view missing from popup bundle"
 grep -q '已泄露' "$POPUP" || fail "health sections missing from popup bundle"
 grep -q '/api/audit' "$POPUP" || fail "audit endpoint call missing from popup bundle"
-green "  password health page present"
+# ...and reachable: MainView checks `showSettings` before `showHealth`, so the settings
+# page must clear its own flag when it opens the health page, or navigation is swallowed.
+grep -q 'setShowSettings(false);' extension/components/MainView.tsx \
+  && grep -A3 'onOpenHealth={() => {' extension/components/MainView.tsx | grep -q 'setShowSettings(false);' \
+  || fail "opening the health page does not clear the settings flag (navigation is swallowed)"
+green "  password health page reachable from settings"
+
 
 # FR-08: filling must go through the native setter so frameworks observe the change.
 grep -q 'getOwnPropertyDescriptor(HTMLInputElement.prototype' "$CONTENT" \

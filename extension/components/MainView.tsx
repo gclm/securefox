@@ -58,11 +58,21 @@ export const MainView: React.FC<MainViewProps> = ({pendingAddItem, onPendingItem
 
     // 如果显示设置页面，渲染设置视图
     if (showSettings) {
-        return <SettingsView onBack={() => setShowSettings(false)} onOpenHealth={() => setShowHealth(true)}/>;
+        return (
+            <SettingsView
+                onBack={() => setShowSettings(false)}
+                // Clear the settings flag too: `showSettings` is checked first, so leaving it
+                // set would keep rendering this view and swallow the navigation.
+                onOpenHealth={() => {
+                    setShowSettings(false);
+                    setShowHealth(true);
+                }}
+            />
+        );
     }
 
     if (showHealth) {
-        return <HealthView onBack={() => setShowHealth(false)}/>;
+        return <HealthView onBack={() => { setShowHealth(false); setShowSettings(true); }}/>;
     }
 
     // 如果显示详情页面
