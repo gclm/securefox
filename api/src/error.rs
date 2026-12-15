@@ -1,5 +1,5 @@
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -30,11 +30,17 @@ pub enum ApiError {
 
     #[error("Session expired")]
     SessionExpired,
+
+    #[error("Too many unlock attempts, retry in {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
+
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
+        let (status, error_message) = match &self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found"),
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "Bad request"),
@@ -42,6 +48,8 @@ impl IntoResponse for ApiError {
             ApiError::VaultLocked => (StatusCode::FORBIDDEN, "Vault is locked"),
             ApiError::InvalidPassword => (StatusCode::UNAUTHORIZED, "Invalid password"),
             ApiError::SessionExpired => (StatusCode::UNAUTHORIZED, "Session expired"),
+            ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "Too many attempts"),
+            ApiError::Forbidden(_) => (StatusCode::FORBIDDEN, "Forbidden"),
         };
 
         let body = Json(json!({
@@ -49,7 +57,16 @@ impl IntoResponse for ApiError {
             "message": self.to_string(),
         }));
 
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+
+        // Tell well-behaved clients how long to wait before retrying (AC-14).
+        if let ApiError::RateLimited { retry_after_secs } = self {
+            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+
+        response
     }
 }
 

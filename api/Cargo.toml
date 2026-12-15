@@ -6,7 +6,9 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-default = []
+# The service always runs with git sync available; keeping it off by default made
+# `cargo build -p securefox-api` silently compile out the sync paths.
+default = ["git"]
 git = []
 
 [dependencies]
@@ -37,6 +39,9 @@ chrono = { version = "0.4", features = ["serde"] }
 anyhow.workspace = true
 thiserror.workspace = true
 
+# Secrets held in memory are zeroized on drop
+zeroize = { version = "1.7", features = ["derive"] }
+
 # Logging
 tracing.workspace = true
 
@@ -52,3 +57,4 @@ chrono = "0.4"
 
 [dev-dependencies]
 tokio-test = "0.4"
+tempfile = "3.8"

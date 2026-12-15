@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UnlockRequest {
@@ -21,11 +22,61 @@ pub struct VaultSummary {
     pub last_sync: Option<DateTime<Utc>>,
 }
 
+/// Combined health + vault status, served by `GET /api/status`.
+///
+/// This single endpoint replaces the former `/health` + `/api/status` pair so the
+/// extension can decide its UI state in one round-trip.
+///
+/// `status` is one of `unconfigured` / `locked` / `unlocked`. The `offline` state
+/// is never returned by the server: it is what a client concludes when this
+/// endpoint is unreachable.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
+    pub status: VaultStatus,
+    pub service: String,
+    pub version: String,
+    pub vault_exists: bool,
     pub locked: bool,
     pub session_valid: bool,
-    pub vault_exists: bool,
+    /// Absolute path of the vault this service has open. Lets clients tell whether the
+    /// running daemon is guarding *their* vault or a different one.
+    pub vault_path: String,
+    pub keychain_unlock_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+}
+
+/// Vault lifecycle state as reported over HTTP.
+///
+/// `bw status` compatibility: this is the field scripts branch on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultStatus {
+    /// No vault file on disk yet
+    Unconfigured,
+    /// Vault exists but is locked
+    Locked,
+    /// Vault is unlocked and usable
+    Unlocked,
+}
+
+impl VaultStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VaultStatus::Unconfigured => "unconfigured",
+            VaultStatus::Locked => "locked",
+            VaultStatus::Unlocked => "unlocked",
+        }
+    }
+}
+
+impl std::fmt::Display for VaultStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,11 +107,16 @@ pub struct TotpResponse {
     pub ttl: u64, // Time to live in seconds
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub struct ListItemsQuery {
     pub folder_id: Option<String>,
     pub search: Option<String>,
+    /// Substring of any login URI host, e.g. `github.com`.
     pub domain: Option<String>,
+    /// `login` | `card` | `note` | `identity` (or the Bitwarden numeric form).
+    pub item_type: Option<String>,
+    pub favorite: Option<bool>,
 }
 
 /// Request body for creating a new item
@@ -141,6 +197,51 @@ pub struct SyncResponse {
     pub error: Option<String>,
 }
 
+/// Which side wins when resolving a sync conflict.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolveChoice {
+    Ours,
+    Theirs,
+}
+
+/// Body of `POST /api/sync/resolve`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResolveRequest {
+    pub choice: ResolveChoice,
+}
+
+/// Result of a conflict resolution.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResolveResponse {
+    pub resolved: bool,
+    /// Snapshot written before the vault was overwritten, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
+/// Body of `POST /api/folders`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateFolderRequest {
+    pub name: String,
+}
+
+/// Body of `PUT /api/folders/:id`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RenameFolderRequest {
+    pub name: String,
+}
+
+/// Body of `POST /api/unlock/keychain`.
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct KeychainUnlockRequest {
+    /// Persist the shortcut for next time (user must have opted in already).
+    #[serde(default)]
+    pub remember: bool,
+}
+
 /// Request to clone a remote vault
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CloneRequest {
@@ -155,16 +256,34 @@ pub struct CloneResponse {
     pub vault_path: String,
 }
 
-/// Sync status information
+/// Sync status information.
+///
+/// `state` is computed from the local repository only (no network I/O) and then
+/// promoted to `error` when the last background sync failed. `has_local_changes` /
+/// `has_remote_updates` are kept for backward compatibility with existing clients
+/// and are derived from `state`.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncStatusResponse {
+    pub state: String,
     pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
     pub sync_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_mode: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub dirty_files: usize,
     pub has_local_changes: Option<bool>,
     pub has_remote_updates: Option<bool>,
+    /// Files that differ between local HEAD and the pending upstream commit.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub conflicts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -174,12 +293,29 @@ pub struct VersionResponse {
     pub git_commit: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+/// An unlocked vault session.
+///
+/// The master password is kept only for the lifetime of the session because the
+/// vault has to be re-encrypted on every write. It is wrapped in `Zeroizing` so the
+/// buffer is wiped when the session is dropped, and `Debug` is implemented manually
+/// so it can never leak into logs.
+#[derive(Clone)]
 pub struct Session {
     pub id: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
-    pub master_password: String, // In production, store key derivation instead
+    pub master_password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("master_password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Session {
@@ -189,7 +325,7 @@ impl Session {
             id: Uuid::new_v4().to_string(),
             created_at: now,
             expires_at: now + chrono::Duration::from_std(timeout).unwrap(),
-            master_password,
+            master_password: Zeroizing::new(master_password),
         }
     }
 

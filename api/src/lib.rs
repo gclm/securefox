@@ -2,7 +2,9 @@ mod auth;
 mod error;
 mod handlers;
 mod models;
+mod session_gc;
 mod state;
+mod sync_worker;
 
 use axum::{
     http::Method,
@@ -15,7 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tower::ServiceBuilder;
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, Any, CorsLayer},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
     LatencyUnit,
 };
@@ -26,9 +28,89 @@ pub use state::AppState;
 pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
     let state = AppState::new(vault_path, unlock_timeout);
 
-    // CORS configuration - allow all origins for development
+    // Bound how long decrypted secrets can outlive the unlock timeout (FR-15).
+    // Spawned from the same `AppState` instance the router uses, otherwise the
+    // sweep would operate on a separate, empty sessions map.
+    session_gc::spawn(state.clone());
+
+    // Debounced background commit/push (FR-13).
+    if let Some(receiver) = state.take_push_receiver() {
+        tokio::spawn(sync_worker::run_loop(
+            state.vault_path.clone(),
+            receiver,
+            state.last_sync_error.clone(),
+        ));
+    }
+
+    // Periodic pull. Runs here (not in `run`) so it shares the router's `AppState`
+    // and can refresh the in-memory vault after a pull changes `vault.sf` (FR-12).
+    #[cfg(feature = "git")]
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            use securefox_core::config::ConfigManager;
+            use securefox_core::git_sync::{GitSync, RetryConfig};
+            use tokio::time::{interval, Duration};
+
+            tokio::time::sleep(Duration::from_secs(10)).await;
+
+            let interval_secs = ConfigManager::with_vault_dir(&state.vault_path)
+                .load()
+                .ok()
+                .and_then(|config| config.sync_config)
+                .filter(|config| config.enabled)
+                .and_then(|config| config.mode.interval_seconds())
+                .unwrap_or(600);
+
+            tracing::info!("Periodic pull started (every {} seconds)", interval_secs);
+            let mut ticker = interval(Duration::from_secs(interval_secs));
+            ticker.tick().await;
+
+            loop {
+                ticker.tick().await;
+
+                let path = state.vault_path.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    // The closure returns `Result<bool, SyncError>` so the pull error
+                    // classification (network/auth/conflict) survives to the caller.
+                    let sync = GitSync::init(&path)
+                        .map_err(|e| securefox_core::git_sync::SyncError::Other(e.to_string()))?;
+                    sync.pull_with_retry(&RetryConfig::default())
+                })
+                .await;
+
+                match result {
+                    Ok(Ok(true)) => {
+                        // Remote moved: refresh memory so the next write does not
+                        // overwrite what we just pulled.
+                        if let Err(error) = state.reload_with_any_session() {
+                            tracing::warn!("vault reload after pull failed: {}", error);
+                        }
+                        if let Ok(manager) = ConfigManager::new() {
+                            let _ = manager.update_last_sync_at(chrono::Utc::now());
+                        }
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!("Periodic pull failed: {}", error);
+                        state.set_last_sync_error(Some(error.to_string()));
+                    }
+                    Err(error) => tracing::warn!("Periodic pull task failed: {}", error),
+                }
+            }
+        });
+    }
+
+    // CORS: only browser-extension origins and explicit local origins may call the API.
+    // A bare `Any` would let any web page in the browser drive the local vault (FR-14).
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin, _parts| {
+            let bytes = origin.as_bytes();
+            bytes.starts_with(b"chrome-extension://")
+                || bytes.starts_with(b"moz-extension://")
+                || bytes == b"http://127.0.0.1:8787"
+                || bytes == b"http://localhost:8787"
+        }))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -44,13 +126,13 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
         .route("/status", get(handlers::auth::status))
         .route("/version", get(handlers::health::version))
         .route("/sync/clone", post(handlers::sync::clone))
-        .route("/sync/status", get(handlers::sync::status));
+        .route("/sync/status", get(handlers::sync::status))
+        // Keychain shortcut; the handler itself enforces the opt-in (FR-16).
+        .route("/unlock/keychain", post(handlers::keychain::unlock));
 
     // Protected routes (authentication required)
     let protected_routes = Router::new()
         .route("/lock", post(handlers::auth::lock))
-        // Lightweight ping endpoint (triggers session refresh via auth middleware)
-        .route("/ping", get(handlers::health::ping))
         // Item CRUD routes
         .route("/items", get(handlers::items::list_items))
         .route("/items", post(handlers::items::create_item))
@@ -64,9 +146,22 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
             "/generate/password",
             post(handlers::generate::generate_password),
         )
+        // Folder CRUD (FR-11)
+        .route(
+            "/folders",
+            get(handlers::folders::list).post(handlers::folders::create),
+        )
+        .route(
+            "/folders/:id",
+            put(handlers::folders::rename).delete(handlers::folders::delete),
+        )
         // Sync routes (push/pull require auth)
         .route("/sync/push", post(handlers::sync::push))
         .route("/sync/pull", post(handlers::sync::pull))
+        .route("/sync/resolve", post(handlers::conflict::resolve))
+        // Keychain opt-in management (FR-16)
+        .route("/keychain/enable", post(handlers::keychain::enable))
+        .route("/keychain/disable", post(handlers::keychain::disable))
         // Apply auth middleware to protected routes
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -78,8 +173,8 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
         .merge(public_auth_routes)
         .merge(protected_routes);
 
-    // Health check route (no auth required)
-    let health_routes = Router::new().route("/health", get(handlers::health::health_check));
+    // NOTE: `/health` was removed on purpose. `GET /api/status` is the single health
+    // + state entry point so clients never observe a torn state between two calls.
 
     // WebSocket route for real-time updates
     let ws_routes = Router::new().route("/ws", get(handlers::websocket::websocket_handler));
@@ -87,7 +182,6 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
     // Combine all routes
     Router::new()
         .nest("/api", api_routes)
-        .merge(health_routes)
         .merge(ws_routes)
         .layer(
             ServiceBuilder::new()
@@ -131,64 +225,6 @@ pub async fn run(vault_path: PathBuf, host: String, port: u16, unlock_timeout: u
     tracing::info!("  Vault: {}", vault_path.display());
     tracing::info!("  Unlock Timeout: {} seconds", unlock_timeout);
     tracing::info!("{}", "=".repeat(60));
-
-    // Spawn background task for periodic pull if git feature is enabled
-    #[cfg(feature = "git")]
-    {
-        use securefox_core::config::ConfigManager;
-        use securefox_core::git_sync::{GitSync, RetryConfig};
-        use tokio::time::{interval, Duration};
-
-        let vault_path_clone = vault_path.clone();
-        tokio::spawn(async move {
-            // Wait a bit for service to stabilize
-            tokio::time::sleep(Duration::from_secs(10)).await;
-
-            // Determine pull interval from config
-            let interval_secs = match ConfigManager::new() {
-                Ok(cm) => match cm.load() {
-                    Ok(config) => {
-                        if let Some(sync) = config.sync_config {
-                            if sync.enabled {
-                                match sync.mode {
-                                    securefox_core::models::SyncMode::Auto { interval_seconds } => {
-                                        interval_seconds
-                                    }
-                                    securefox_core::models::SyncMode::Manual => 600,
-                                }
-                            } else {
-                                0 // sync disabled
-                            }
-                        } else {
-                            600
-                        }
-                    }
-                    Err(_) => 600,
-                },
-                Err(_) => 600,
-            };
-
-            if interval_secs == 0 {
-                tracing::info!("Periodic pull disabled (sync not enabled or manual mode)");
-                return;
-            }
-
-            tracing::info!("Periodic pull started (every {} seconds)", interval_secs);
-            let mut ticker = interval(Duration::from_secs(interval_secs));
-            ticker.tick().await;
-
-            loop {
-                ticker.tick().await;
-                if let Ok(sync) = GitSync::init(&vault_path_clone) {
-                    if let Err(e) = sync.pull_with_retry(&RetryConfig::default()) {
-                        tracing::warn!("Periodic pull failed: {}", e);
-                    } else {
-                        tracing::info!("Periodic pull: checked for remote updates");
-                    }
-                }
-            }
-        });
-    }
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

@@ -1,48 +1,120 @@
 // handlers/auth.rs
 pub mod auth_impl {
     use crate::{
-        models::{StatusResponse, UnlockRequest, UnlockResponse, VaultSummary},
+        models::{StatusResponse, UnlockRequest, UnlockResponse, VaultStatus, VaultSummary},
         ApiError, AppState, Result,
     };
-    use axum::{extract::State, Json};
+    use axum::{
+        extract::State,
+        http::{header, HeaderMap},
+        Json,
+    };
+    use securefox_core::config::ConfigManager;
+
+    /// Every local client shares one rate-limit bucket.
+    ///
+    /// The service binds loopback only and serves a single user, so per-connection
+    /// keys would add complexity without adding real protection.
+    const CLIENT_KEY: &str = "local";
+
+    /// Pull a bearer token out of the request headers, if any.
+    fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+    }
+
+    /// Assemble the single status payload used by `/api/status` and `/api/lock`.
+    fn build_status(state: &AppState, session_valid: bool) -> StatusResponse {
+        let storage =
+            securefox_core::storage::VaultStorage::with_path(state.vault_path.join("vault.sf"));
+        let vault_exists = storage.exists();
+        // "locked" only means something once a vault exists; an uninitialised vault is
+        // not locked, it simply has nothing to unlock.
+        let locked = vault_exists && state.is_locked();
+
+        let status = if !vault_exists {
+            VaultStatus::Unconfigured
+        } else if locked {
+            VaultStatus::Locked
+        } else {
+            VaultStatus::Unlocked
+        };
+
+        // Config is best-effort: a corrupt config must not take down the status endpoint.
+        let config = ConfigManager::with_vault_dir(&state.vault_path).load().ok();
+
+        StatusResponse {
+            status,
+            service: "securefox-api".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            vault_exists,
+            locked,
+            session_valid,
+            vault_path: state.vault_path.display().to_string(),
+            keychain_unlock_enabled: config
+                .as_ref()
+                .and_then(|c| c.keychain_unlock_enabled)
+                .unwrap_or(false),
+            last_sync: config.as_ref().and_then(|c| c.last_sync_at),
+            remote_url: config.and_then(|c| c.remote_url),
+        }
+    }
 
     pub async fn unlock(
         State(state): State<AppState>,
         Json(req): Json<UnlockRequest>,
     ) -> Result<Json<UnlockResponse>> {
-        let session = state.unlock(req.password)?;
+        // Server-side throttle. The popup keeps its own counter for UX, but that
+        // is not a security boundary (FR-14).
+        if let Some(retry_after_secs) = state.unlock_retry_after(CLIENT_KEY) {
+            return Err(ApiError::RateLimited { retry_after_secs });
+        }
 
-        let vault = state.get_vault().ok_or(ApiError::VaultLocked)?;
+        match state.unlock(req.password) {
+            Ok(session) => {
+                state.clear_unlock_failures(CLIENT_KEY);
 
-        Ok(Json(UnlockResponse {
-            token: session.id,
-            expires_at: session.expires_at,
-            vault_summary: VaultSummary {
-                item_count: vault.items.len(),
-                folder_count: vault.folders.len(),
-                last_sync: Some(vault.sync_time),
-            },
-        }))
+                let vault = state.get_vault().ok_or(ApiError::VaultLocked)?;
+
+                Ok(Json(UnlockResponse {
+                    token: session.id,
+                    expires_at: session.expires_at,
+                    vault_summary: VaultSummary {
+                        item_count: vault.items.len(),
+                        folder_count: vault.folders.len(),
+                        last_sync: Some(vault.sync_time),
+                    },
+                }))
+            }
+            Err(ApiError::InvalidPassword) => {
+                state.record_unlock_failure(CLIENT_KEY);
+                Err(ApiError::InvalidPassword)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     pub async fn lock(State(state): State<AppState>) -> Result<Json<StatusResponse>> {
         state.lock(None);
-        Ok(Json(StatusResponse {
-            locked: true,
-            session_valid: false,
-            vault_exists: true,
-        }))
+        Ok(Json(build_status(&state, false)))
     }
 
-    pub async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>> {
-        let storage =
-            securefox_core::storage::VaultStorage::with_path(state.vault_path.join("vault.sf"));
+    /// Single health + state endpoint (FR-01).
+    ///
+    /// Publicly reachable so a locked or not-yet-initialised vault can still be
+    /// described. When a valid bearer token is supplied the session is refreshed as
+    /// a side effect, which removes the old ping-then-status round-trip.
+    pub async fn status(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+    ) -> Result<Json<StatusResponse>> {
+        let session_valid = bearer_token(&headers)
+            .map(|token| state.get_session(token).is_some())
+            .unwrap_or(false);
 
-        Ok(Json(StatusResponse {
-            locked: state.is_locked(),
-            session_valid: !state.sessions.read().is_empty(),
-            vault_exists: storage.exists(),
-        }))
+        Ok(Json(build_status(&state, session_valid)))
     }
 }
 
@@ -67,10 +139,79 @@ pub mod items_impl {
 
         let mut items = vault.items;
 
-        // Apply filters
-        if let Some(search) = query.search {
-            let search_lower = search.to_lowercase();
-            items.retain(|i| i.name.to_lowercase().contains(&search_lower));
+        if let Some(folder_id) = query.folder_id.as_deref() {
+            items.retain(|item| item.folder_id.as_deref() == Some(folder_id));
+        }
+
+        if let Some(favorite) = query.favorite {
+            items.retain(|item| item.favorite == favorite);
+        }
+
+        if let Some(item_type) = query.item_type.as_deref() {
+            let wanted = match item_type.to_ascii_lowercase().as_str() {
+                "login" => Some(securefox_core::models::ItemType::LOGIN),
+                "note" | "secure_note" | "securenote" => {
+                    Some(securefox_core::models::ItemType::SECURE_NOTE)
+                }
+                "card" => Some(securefox_core::models::ItemType::CARD),
+                "identity" => Some(securefox_core::models::ItemType::IDENTITY),
+                _ => item_type.parse::<u8>().ok().map(securefox_core::models::ItemType),
+            };
+
+            if let Some(wanted) = wanted {
+                items.retain(|item| item.item_type == wanted);
+            }
+        }
+
+        // Free-text search spans name, username, all URIs and notes — matching only the
+        // name made "search by domain" impossible (FR-03).
+        if let Some(search) = query.search.as_deref() {
+            let needle = search.to_lowercase();
+            items.retain(|item| {
+                let name = item.name.to_lowercase();
+                let username = item
+                    .login
+                    .as_ref()
+                    .and_then(|login| login.username.as_ref())
+                    .map(|value| value.to_lowercase())
+                    .unwrap_or_default();
+                let notes = item
+                    .notes
+                    .as_ref()
+                    .map(|value| value.to_lowercase())
+                    .unwrap_or_default();
+                let uris: String = item
+                    .login
+                    .as_ref()
+                    .and_then(|login| login.uris.as_ref())
+                    .map(|uris| {
+                        uris.iter()
+                            .map(|uri| uri.uri.to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+
+                name.contains(&needle)
+                    || username.contains(&needle)
+                    || notes.contains(&needle)
+                    || uris.contains(&needle)
+            });
+        }
+
+        // `domain` narrows to login URIs specifically, ignoring name matches.
+        if let Some(domain) = query.domain.as_deref() {
+            let needle = domain.to_lowercase();
+            items.retain(|item| {
+                item.login
+                    .as_ref()
+                    .and_then(|login| login.uris.as_ref())
+                    .map(|uris| {
+                        uris.iter()
+                            .any(|uri| uri.uri.to_lowercase().contains(&needle))
+                    })
+                    .unwrap_or(false)
+            });
         }
 
         Ok(Json(items))
@@ -179,11 +320,16 @@ pub mod items_impl {
             secure_note: req.secure_note,
             fields: req.fields,
             reprompt: req.reprompt,
+            password_history: None,
             creation_date: now,
             revision_date: now,
         };
 
         let item_clone = item.clone();
+
+        // Align with upstream before writing so a remote-ahead repository does not turn
+        // this write into a later conflict (FR-32).
+        state.align_before_write(&session.id).await?;
 
         // Save to vault with persistence
         state.update_vault(&session.id, |vault| {
@@ -222,25 +368,42 @@ pub mod items_impl {
             .ok_or(ApiError::NotFound)?
             .clone();
 
-        // Build updated item with new revision date
-        let item = Item {
+        // Build updated item with new revision date.
+        // Start from the *existing* login data so that a changed password can be
+        // archived into `password_history` before being overwritten.
+        let mut item = Item {
             id: updated_item.id,
             item_type: req.item_type,
             name: req.name,
             folder_id: req.folder_id,
             favorite: req.favorite.unwrap_or(false),
             notes: req.notes,
-            login: req.login,
+            login: updated_item.login.clone(),
             card: req.card,
             identity: req.identity,
             secure_note: req.secure_note,
             fields: req.fields,
             reprompt: req.reprompt,
+            password_history: updated_item.password_history.clone(),
             creation_date: updated_item.creation_date,
             revision_date: Utc::now(),
         };
 
+        // Rotate the password: archive the old value only when it actually changed.
+        // This keeps login and non-login items on the same code path.
+        if let Some(new_login) = req.login.as_ref() {
+            let new_password = new_login.password.as_deref();
+            let old_password = item.login.as_ref().and_then(|l| l.password.as_deref());
+            if old_password.is_some() && old_password != new_password {
+                item.archive_current_password();
+            }
+        }
+
+        item.login = req.login;
+
         let item_clone = item.clone();
+
+        state.align_before_write(&session.id).await?;
 
         // Update in vault with persistence
         state.update_vault(&session.id, |vault| {
@@ -260,6 +423,8 @@ pub mod items_impl {
         Extension(session): Extension<Session>,
         Path(id): Path<String>,
     ) -> Result<()> {
+        state.align_before_write(&session.id).await?;
+
         state.update_vault(&session.id, |vault| {
             vault.remove_item(&id).ok_or(ApiError::NotFound)?;
             Ok(())
@@ -317,14 +482,6 @@ pub mod generate_impl {
 pub mod health_impl {
     use crate::models::VersionResponse;
     use axum::Json;
-    use serde_json::json;
-
-    pub async fn health_check() -> Json<serde_json::Value> {
-        Json(json!({
-            "status": "ok",
-            "service": "securefox-api"
-        }))
-    }
 
     pub async fn version() -> Json<VersionResponse> {
         let git_hash = env!("GIT_HASH");
@@ -336,12 +493,6 @@ pub mod health_impl {
             build_time: Some(env!("BUILD_TIME").to_string()),
             git_commit: Some(format!("{}{}", git_hash, dirty_marker)),
         })
-    }
-
-    /// Lightweight ping endpoint that requires authentication.
-    /// Used by the frontend heartbeat to keep backend sessions alive.
-    pub async fn ping() -> Json<serde_json::Value> {
-        Json(json!({ "ok": true }))
     }
 }
 
@@ -496,8 +647,7 @@ pub mod sync_impl {
             use securefox_core::config::ConfigManager;
             use securefox_core::git_sync::GitSync;
 
-            let config_manager = ConfigManager::new()
-                .map_err(|e| ApiError::Internal(format!("Failed to load config: {}", e)))?;
+            let config_manager = ConfigManager::with_vault_dir(&state.vault_path);
             let config = config_manager
                 .load()
                 .map_err(|e| ApiError::Internal(format!("Failed to load config: {}", e)))?;
@@ -511,40 +661,84 @@ pub mod sync_impl {
                 securefox_core::models::SyncMode::Auto { .. } => "auto".to_string(),
             });
 
-            let (has_local_changes, has_remote_updates) = match GitSync::init(&state.vault_path) {
-                Ok(sync) => {
-                    let local = sync.has_local_changes().ok();
-                    let remote = if remote_url.is_some() {
-                        sync.has_remote_updates().ok()
-                    } else {
-                        None
-                    };
-                    (local, remote)
-                }
-                Err(_) => (None, None),
+            // State is derived from the local repository only — the old code called
+            // `has_remote_updates()` here, which performs a network fetch on what is
+            // supposed to be a cheap read-only status call (FR-26).
+            let view = GitSync::open(&state.vault_path)
+                .ok()
+                .map(|sync| sync.status_view());
+
+            // No repository on disk: unconfigured when there is no remote either,
+            // otherwise "unknown" (configured but never fetched).
+            let no_repo_state = if remote_url.is_some() {
+                "unknown"
+            } else {
+                "unconfigured"
+            };
+
+            let (repo_state, ahead, behind, dirty_files) = match &view {
+                Some(v) => (v.state.as_str().to_string(), v.ahead, v.behind, v.dirty_files),
+                None => (no_repo_state.to_string(), 0, 0, 0),
+            };
+
+            let last_error = state.last_sync_error();
+
+            // A failed sync outranks every repo state except an unresolved conflict:
+            // the repository may look clean while the last push silently failed.
+            let effective_state = if repo_state == "conflicted" {
+                repo_state.clone()
+            } else if last_error.is_some() {
+                "error".to_string()
+            } else {
+                repo_state.clone()
+            };
+
+            let has_local_changes = matches!(repo_state.as_str(), "local-ahead" | "diverged");
+            let has_remote_updates = matches!(repo_state.as_str(), "remote-ahead" | "diverged");
+
+            // Only populated while a merge is pending, so clients can render the
+            // resolution prompt without a second request.
+            let conflicts = if repo_state == "conflicted" {
+                GitSync::open(&state.vault_path)
+                    .map(|sync| sync.conflict_paths())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
 
             Ok(Json(SyncStatusResponse {
+                state: effective_state,
                 configured: remote_url.is_some(),
                 remote_url,
                 sync_enabled,
                 sync_mode,
-                has_local_changes,
-                has_remote_updates,
-                last_error: None,
+                ahead,
+                behind,
+                dirty_files,
+                has_local_changes: Some(has_local_changes),
+                has_remote_updates: Some(has_remote_updates),
+                conflicts,
+                last_error,
+                last_sync: config.last_sync_at,
             }))
         }
         #[cfg(not(feature = "git"))]
         {
             let _ = state;
             Ok(Json(SyncStatusResponse {
+                state: "error".to_string(),
                 configured: false,
                 remote_url: None,
                 sync_enabled: false,
                 sync_mode: None,
+                ahead: 0,
+                behind: 0,
+                dirty_files: 0,
                 has_local_changes: None,
                 has_remote_updates: None,
+                conflicts: Vec::new(),
                 last_error: Some("Git feature not enabled".to_string()),
+                last_sync: None,
             }))
         }
     }
@@ -591,6 +785,251 @@ pub mod totp {
             code: config.generate()?,
             ttl: config.ttl(),
         }))
+    }
+}
+
+pub mod folders {
+    use crate::{
+        models::{CreateFolderRequest, RenameFolderRequest, Session},
+        ApiError, AppState, Result,
+    };
+    use axum::{
+        extract::{Path, State},
+        Extension, Json,
+    };
+    use securefox_core::models::Folder;
+
+    pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<Folder>>> {
+        let vault = state.get_vault().ok_or(ApiError::VaultLocked)?;
+        Ok(Json(vault.folders))
+    }
+
+    pub async fn create(
+        State(state): State<AppState>,
+        Extension(session): Extension<Session>,
+        Json(req): Json<CreateFolderRequest>,
+    ) -> Result<Json<Folder>> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(ApiError::BadRequest("folder name is required".to_string()));
+        }
+
+        state.align_before_write(&session.id).await?;
+
+        let folder = Folder::new(name);
+        let snapshot = folder.clone();
+
+        state.update_vault(&session.id, |vault| {
+            if vault.add_folder(folder) {
+                Ok(())
+            } else {
+                Err(ApiError::BadRequest("folder already exists".to_string()))
+            }
+        })?;
+
+        Ok(Json(snapshot))
+    }
+
+    pub async fn rename(
+        State(state): State<AppState>,
+        Extension(session): Extension<Session>,
+        Path(id): Path<String>,
+        Json(req): Json<RenameFolderRequest>,
+    ) -> Result<Json<Folder>> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(ApiError::BadRequest("folder name is required".to_string()));
+        }
+
+        state.align_before_write(&session.id).await?;
+
+        state.update_vault(&session.id, |vault| {
+            if vault.rename_folder(&id, &name) {
+                Ok(())
+            } else {
+                Err(ApiError::BadRequest(
+                    "folder not found or name already in use".to_string(),
+                ))
+            }
+        })?;
+
+        let vault = state.get_vault().ok_or(ApiError::VaultLocked)?;
+        let folder = vault
+            .folders
+            .into_iter()
+            .find(|folder| folder.id == id)
+            .ok_or(ApiError::NotFound)?;
+
+        Ok(Json(folder))
+    }
+
+    /// Deleting a folder never deletes its items: they simply become unfiled.
+    pub async fn delete(
+        State(state): State<AppState>,
+        Extension(session): Extension<Session>,
+        Path(id): Path<String>,
+    ) -> Result<()> {
+        state.align_before_write(&session.id).await?;
+
+        state.update_vault(&session.id, |vault| {
+            if vault.remove_folder(&id) {
+                Ok(())
+            } else {
+                Err(ApiError::NotFound)
+            }
+        })?;
+
+        Ok(())
+    }
+}
+
+pub mod conflict {
+    use crate::{
+        models::{ResolveChoice, SyncResolveRequest, SyncResolveResponse},
+        ApiError, AppState, Result,
+    };
+    use axum::{extract::State, Json};
+    use securefox_core::git_sync::{ConflictChoice, GitSync};
+
+    /// Resolve a pending merge by taking one whole side (FR-29).
+    pub async fn resolve(
+        State(state): State<AppState>,
+        Json(req): Json<SyncResolveRequest>,
+    ) -> Result<Json<SyncResolveResponse>> {
+        let choice = match req.choice {
+            ResolveChoice::Ours => ConflictChoice::Ours,
+            ResolveChoice::Theirs => ConflictChoice::Theirs,
+        };
+
+        let path = state.vault_path.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let sync = GitSync::init(&path)?;
+            sync.resolve_conflict(choice)
+        })
+        .await
+        .map_err(|error| ApiError::Internal(format!("resolve task failed: {}", error)))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+
+        // The on-disk vault may now be the other side; refresh memory before any
+        // further write so we never re-commit stale content.
+        let _ = state.reload_with_any_session();
+
+        Ok(Json(SyncResolveResponse {
+            resolved: true,
+            backup: outcome.map(|path| path.display().to_string()),
+        }))
+    }
+}
+
+pub mod keychain {
+    use crate::{
+        models::{
+            KeychainUnlockRequest, Session, UnlockResponse, VaultSummary,
+        },
+        ApiError, AppState, Result,
+    };
+    use axum::{
+        extract::State,
+        Extension, Json,
+    };
+    use securefox_core::config::ConfigManager;
+    use securefox_core::keychain::Keychain;
+
+    const ACCOUNT: &str = "master_password";
+    const CLIENT_KEY: &str = "local";
+
+    fn manager(state: &AppState) -> ConfigManager {
+        ConfigManager::with_vault_dir(&state.vault_path)
+    }
+
+    /// Enable the shortcut, storing the already-verified master password (FR-16).
+    ///
+    /// Requires an unlocked session, so the user never re-types their password and we
+    /// know the value actually unlocks this vault.
+    pub async fn enable(
+        State(state): State<AppState>,
+        Extension(session): Extension<Session>,
+    ) -> Result<Json<serde_json::Value>> {
+        let password = session.master_password.as_str().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            Keychain::new().store_credential(ACCOUNT, &password)
+        })
+        .await
+        .map_err(|error| ApiError::Internal(format!("keychain task failed: {}", error)))?
+        .map_err(|error| ApiError::Internal(format!("keychain store failed: {}", error)))?;
+
+        manager(&state)
+            .update_keychain_enabled(true)
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+
+        Ok(Json(serde_json::json!({ "enabled": true })))
+    }
+
+    /// Disable the shortcut and erase the stored credential.
+    pub async fn disable(State(state): State<AppState>) -> Result<Json<serde_json::Value>> {
+        let removed = tokio::task::spawn_blocking(|| {
+            let keychain = Keychain::new();
+            keychain.delete_credential(ACCOUNT)
+        })
+        .await
+        .map_err(|error| ApiError::Internal(format!("keychain task failed: {}", error)))?;
+
+        if let Err(error) = removed {
+            // Absent entry is fine; anything else is worth reporting.
+            tracing::info!("keychain credential not removed: {}", error);
+        }
+
+        manager(&state)
+            .update_keychain_enabled(false)
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+
+        Ok(Json(serde_json::json!({ "enabled": false })))
+    }
+
+    /// Unlock using the OS keychain. Refused unless the user opted in.
+    pub async fn unlock(
+        State(state): State<AppState>,
+        Json(_req): Json<KeychainUnlockRequest>,
+    ) -> Result<Json<UnlockResponse>> {
+        let config = manager(&state);
+        if !config.keychain_unlock_enabled() {
+            return Err(ApiError::Forbidden(
+                "keychain unlock is disabled; enable it in settings first".to_string(),
+            ));
+        }
+
+        if let Some(retry_after_secs) = state.unlock_retry_after(CLIENT_KEY) {
+            return Err(ApiError::RateLimited { retry_after_secs });
+        }
+
+        let password = tokio::task::spawn_blocking(|| Keychain::new().get_credential(ACCOUNT))
+            .await
+            .map_err(|error| ApiError::Internal(format!("keychain task failed: {}", error)))?
+            .map_err(|error| {
+                ApiError::Forbidden(format!("no credential in keychain: {}", error))
+            })?;
+
+        match state.unlock(password) {
+            Ok(session) => {
+                state.clear_unlock_failures(CLIENT_KEY);
+                let vault = state.get_vault().ok_or(ApiError::VaultLocked)?;
+
+                Ok(Json(UnlockResponse {
+                    token: session.id,
+                    expires_at: session.expires_at,
+                    vault_summary: VaultSummary {
+                        item_count: vault.items.len(),
+                        folder_count: vault.folders.len(),
+                        last_sync: Some(vault.sync_time),
+                    },
+                }))
+            }
+            Err(error) => {
+                state.record_unlock_failure(CLIENT_KEY);
+                Err(error)
+            }
+        }
     }
 }
 

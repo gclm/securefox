@@ -14,7 +14,12 @@ pub async fn auth_middleware(
 ) -> Result<Response, ApiError> {
     // Skip auth for certain routes
     let path = request.uri().path();
-    if path == "/api/unlock" || path == "/api/status" || path == "/health" || path == "/ws" {
+    // `/health` was merged into `/api/status`; the two unlock entry points must stay
+    // public (they are protected by the server-side rate limiter instead).
+    if matches!(
+        path,
+        "/api/unlock" | "/api/unlock/keychain" | "/api/status" | "/api/version" | "/ws"
+    ) {
         return Ok(next.run(request).await);
     }
 
