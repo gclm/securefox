@@ -165,10 +165,10 @@ jobs:
           echo "### 📦 Installation" >> release_notes.md
           echo "" >> release_notes.md
           echo "\`\`\`bash" >> release_notes.md
-          echo "# macOS / Linux" >> release_notes.md
+          echo "# macOS / Linux (no sudo)" >> release_notes.md
           echo "tar -xzf securefox-*.tar.gz" >> release_notes.md
-          echo "sudo mv securefox /usr/local/bin/" >> release_notes.md
-          echo "securefox version" >> release_notes.md
+          echo "mkdir -p ~/.local/bin && install -m755 securefox ~/.local/bin/ && ln -sf securefox ~/.local/bin/sfox" >> release_notes.md
+          echo "sfox --version && sfox service install && sfox service start" >> release_notes.md
           echo "\`\`\`" >> release_notes.md
           echo "" >> release_notes.md
           echo "---" >> release_notes.md
@@ -187,16 +187,4 @@ jobs:
           draft: false
           prerelease: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  trigger-tap-update:
-    name: Trigger Homebrew Tap Update
-    needs: [build, create-release]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Trigger update-formulas workflow
-        run: |
-          gh api repos/gclm/homebrew-tap/actions/workflows/update-formulas.yml/dispatches \
-            -f ref=main
-        env:
-          GH_TOKEN: ${{ secrets.TAP_TOKEN }}

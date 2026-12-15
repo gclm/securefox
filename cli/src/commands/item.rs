@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use dialoguer::Confirm;
 use securefox_core::models::{Item, ItemType, LoginData, LoginUri, Vault};
+use securefox_core::totp::TotpConfig;
 
 use crate::commands::generate::copy_secret;
 use crate::output::{CliError, Format};
@@ -107,12 +108,33 @@ fn resolve(items: &[Item], query: &str) -> Result<usize, CliError> {
 fn field_of(item: &Item, field: &str) -> Result<String, CliError> {
     let login = item.login.as_ref();
 
+    // `totp` returns the live 6-digit code, not the otpauth:// seed: what a human
+    // wants on a terminal is the code to type right now. Use `--field totp-uri` for
+    // the raw seed.
+    match field.to_ascii_lowercase().as_str() {
+        "totp" | "otp" => {
+            let uri = login
+                .and_then(|login| login.totp.as_deref())
+                .ok_or_else(|| CliError::new("item has no TOTP secret"))?;
+            return Ok(TotpConfig::from_uri(uri)
+                .map_err(|error| CliError::new(format!("invalid TOTP uri: {}", error)))?
+                .generate()?
+            );
+        }
+        "totp-uri" | "otpauth" => {
+            return login
+                .and_then(|login| login.totp.clone())
+                .ok_or_else(|| CliError::new("item has no TOTP secret"));
+        }
+        _ => {}
+    }
+
     let value = match field.to_ascii_lowercase().as_str() {
         "name" => Some(item.name.clone()),
         "notes" => item.notes.clone(),
         "username" => login.and_then(|login| login.username.clone()),
         "password" => login.and_then(|login| login.password.clone()),
-        "totp" => login.and_then(|login| login.totp.clone()),
+        "totp" | "otp" | "totp-uri" | "otpauth" => unreachable!("handled above"),
         "uri" => login
             .and_then(|login| login.uris.as_ref())
             .and_then(|uris| uris.first())
@@ -393,11 +415,23 @@ fn create(
 ) -> Result<(), CliError> {
     ctx.guard_write()?;
 
+    let wanted_type = item_type_from(&item_type)?;
+
+    // Only login items have dedicated flags. Other types carry fields the flags cannot
+    // express (card number, identity name parts, note body), so creating one without a
+    // JSON template would silently produce an empty item — refuse instead.
+    if from_json.is_none() && wanted_type != ItemType::LOGIN {
+        return Err(CliError::usage(format!(
+            "creating a {} item needs --from-json (flags only cover login fields)",
+            item_type
+        )));
+    }
+
     let mut item = match from_json.as_ref() {
         Some(path) => read_json_item(path)?,
         None => {
             let mut fresh = Item::new_login(name.clone().unwrap_or_default());
-            fresh.item_type = item_type_from(&item_type)?;
+            fresh.item_type = wanted_type;
             fresh
         }
     };

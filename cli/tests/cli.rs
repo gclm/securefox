@@ -32,6 +32,7 @@ fn seed(dir: &Path) {
             uri: "https://github.com".to_string(),
             match_type: None,
         }]);
+        login.totp = Some("otpauth://totp/SecureFox:test?secret=JBSWY3DPEHPK3PXP&issuer=SecureFox".to_string());
     }
 
     VaultStorage::with_path(dir.join("vault.sf"))
@@ -281,6 +282,39 @@ fn vault_verify_reports_counts_without_a_session() {
         .output()
         .expect("run sfox");
     assert_eq!(wrong.status.code(), Some(4));
+}
+
+#[test]
+fn field_totp_returns_live_code_and_totp_uri_returns_seed() {
+    let (_dir, path) = seeded();
+
+    let out = run(&path, &["item", "get", "GitHub Personal", "--field", "totp"]);
+    let code = stdout(&out);
+    assert_eq!(
+        code.trim().len(),
+        6,
+        "totp must be a 6-digit code, got {:?} (exit {:?}, stderr {:?})",
+        code,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(code.trim().chars().all(|c| c.is_ascii_digit()), "got {:?}", code);
+
+    let seed = stdout(&run(&path, &["item", "get", "GitHub Personal", "--field", "totp-uri"]));
+    assert!(seed.trim().starts_with("otpauth://totp/"), "got {:?}", seed);
+}
+
+#[test]
+fn creating_non_login_without_json_is_refused() {
+    let (_dir, path) = seeded();
+
+    let out = run(&path, &["item", "create", "--name", "MyCard", "--type", "card"]);
+    assert_eq!(out.status.code(), Some(2), "must be a usage error");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--from-json"));
+
+    // And nothing was written.
+    let after = stdout(&run(&path, &["item", "list"]));
+    assert!(!after.contains("MyCard"));
 }
 
 #[test]

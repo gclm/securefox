@@ -110,6 +110,12 @@ jobs:
           pnpm build
           echo "::endgroup::"
 
+      - name: Artifact assertions
+        run: |
+          echo "::group::Build-artifact assertions"
+          ./scripts/assert-artifacts.sh
+          echo "::endgroup::"
+
       - name: Generate extension summary
         if: always()
         run: |

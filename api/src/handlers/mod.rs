@@ -118,7 +118,6 @@ pub mod auth_impl {
     }
 }
 
-// Simplified placeholder handlers for other modules
 pub mod items_impl {
     use crate::models::{CreateItemRequest, ListItemsQuery, Session, UpdateItemRequest};
     use crate::{ApiError, AppState, Result};

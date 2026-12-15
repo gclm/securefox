@@ -223,7 +223,7 @@ pub enum ItemCommand {
         /// Copy the password instead of printing it
         #[arg(short = 'c', long)]
         copy: bool,
-        /// Print only this field (username|password|totp|uri|notes|name)
+        /// Print only this field (username|password|totp|totp-uri|uri|notes|name); totp = live 6-digit code
         #[arg(long)]
         field: Option<String>,
     },
