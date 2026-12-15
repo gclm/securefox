@@ -68,12 +68,14 @@ export async function getStatus(): Promise<StatusResponse> {
 }
 
 /**
- * Ping the backend (authenticated, triggers session refresh)
+ * Verify the session is still live. `/api/status` refreshes the session as a side
+ * effect whenever a valid token is present, so this replaces the old `/api/ping`
+ * round-trip — one request now both probes and refreshes.
  */
 export async function ping(): Promise<boolean> {
     try {
-        const response = await apiCall<{ ok: boolean }>('get', API_ENDPOINTS.PING);
-        return response.ok === true;
+        const status = await apiCall<StatusResponse>('get', API_ENDPOINTS.STATUS);
+        return status.sessionValid === true && status.status === 'unlocked';
     } catch {
         return false;
     }

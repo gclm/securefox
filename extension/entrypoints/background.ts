@@ -3,12 +3,20 @@ import * as authApi from '@/lib/api/auth';
 import * as entriesApi from '@/lib/api/entries';
 import {getAutoLockMinutes} from '@/lib/storage';
 import {findMatchingItems} from '@/utils/helpers';
+import {getSyncStatus} from '@/lib/api/sync';
 
 export default defineBackground(() => {
     console.log('SecureFox background service started', {id: browser.runtime.id});
 
     const AUTO_LOCK_ALARM = 'securefox-auto-lock';
     const KEEPALIVE_ALARM = 'securefox-keepalive';
+    const HEALTH_ALARM = 'securefox-health';
+
+    /** Same failure is reported at most once per window (FR-20). */
+    const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
+    const NOTIFY_KEY = 'securefox_notify_last';
+    const OFFLINE_FLAG_KEY = 'securefox_service_offline';
+    const SYNC_FAIL_KEY = 'securefox_sync_fail_count';
 
     // Start session keep-alive mechanism (for "lock on browser close" mode)
     // 使用 chrome.alarms 而非 setInterval，确保 service worker 休眠后仍能触发
@@ -51,6 +59,10 @@ export default defineBackground(() => {
         });
     };
 
+    // Cheap loopback health probe. One minute is well within the notification
+    // cooldown and costs a single local HTTP request.
+    void chrome.alarms.create(HEALTH_ALARM, {periodInMinutes: 1});
+
     // Handle alarms
     chrome.alarms.onAlarm.addListener(async (alarm) => {
         if (alarm.name === AUTO_LOCK_ALARM) {
@@ -70,6 +82,17 @@ export default defineBackground(() => {
                 });
             } catch (error) {
                 console.error('Failed to process auto-lock alarm:', error);
+            }
+        }
+
+        if (alarm.name === HEALTH_ALARM) {
+            try {
+                await authApi.getStatus();
+                await markServiceOnline();
+                await trackSyncHealth();
+            } catch (error) {
+                await setBadge('offline', 0);
+                await markServiceOffline();
             }
         }
 
@@ -94,6 +117,100 @@ export default defineBackground(() => {
         }
     });
 
+    /**
+     * Show a desktop notification at most once per cooldown window.
+     *
+     * Without the cooldown a stopped service would fire an alert every minute, which
+     * trains the user to ignore it.
+     */
+    const notifyThrottled = async (kind: 'offline' | 'sync', title: string, message: string) => {
+        const stored = await chrome.storage.local.get(NOTIFY_KEY);
+        const last = (stored[NOTIFY_KEY] || {}) as Record<string, number>;
+        const now = Date.now();
+
+        if (last[kind] && now - last[kind] < NOTIFY_COOLDOWN_MS) {
+            return;
+        }
+
+        last[kind] = now;
+        await chrome.storage.local.set({[NOTIFY_KEY]: last});
+
+        try {
+            await chrome.notifications.create(`securefox:${kind}:${now}`, {
+                type: 'basic',
+                iconUrl: chrome.runtime.getURL('icon/128.png'),
+                title,
+                message,
+            });
+        } catch (error) {
+            console.warn('SecureFox: notification unavailable', error);
+        }
+    };
+
+    /** Idempotent: only the first failing probe notifies. */
+    const markServiceOffline = async () => {
+        const stored = await chrome.storage.session.get(OFFLINE_FLAG_KEY);
+        if (stored[OFFLINE_FLAG_KEY]) {
+            return;
+        }
+
+        await chrome.storage.session.set({[OFFLINE_FLAG_KEY]: true});
+        await notifyThrottled(
+            'offline',
+            'SecureFox 服务未运行',
+            '本地服务已停止，密码库暂不可用。运行 `sfox service start` 恢复。'
+        );
+    };
+
+    const markServiceOnline = async () => {
+        const stored = await chrome.storage.session.get(OFFLINE_FLAG_KEY);
+        if (!stored[OFFLINE_FLAG_KEY]) {
+            return;
+        }
+
+        await chrome.storage.session.remove(OFFLINE_FLAG_KEY);
+
+        // Alerting again must be possible after a recovery.
+        const stored2 = await chrome.storage.local.get(NOTIFY_KEY);
+        const last = (stored2[NOTIFY_KEY] || {}) as Record<string, number>;
+        delete last.offline;
+        await chrome.storage.local.set({[NOTIFY_KEY]: last});
+    };
+
+    /** Notify after two consecutive failing sync checks, then reset on recovery. */
+    const trackSyncHealth = async () => {
+        try {
+            const status = await getSyncStatus();
+            const failing = Boolean(status.lastError) || status.state === 'error' || status.state === 'conflicted';
+
+            const stored = await chrome.storage.session.get(SYNC_FAIL_KEY);
+            const previous = (stored[SYNC_FAIL_KEY] || 0) as number;
+
+            if (failing) {
+                const next = previous + 1;
+                await chrome.storage.session.set({[SYNC_FAIL_KEY]: next});
+
+                if (next >= 2) {
+                    await notifyThrottled(
+                        'sync',
+                        'SecureFox 同步失败',
+                        status.lastError || '自动同步连续失败，运行 `sfox sync doctor` 查看原因。'
+                    );
+                }
+            } else if (previous !== 0) {
+                await chrome.storage.session.set({[SYNC_FAIL_KEY]: 0});
+                const stored2 = await chrome.storage.local.get(NOTIFY_KEY);
+                const last = (stored2[NOTIFY_KEY] || {}) as Record<string, number>;
+                delete last.sync;
+                await chrome.storage.local.set({[NOTIFY_KEY]: last});
+            }
+        } catch (error) {
+            // Sync status is unavailable when the service is down; that path is already
+            // covered by the offline probe.
+            console.log('SecureFox: sync health check skipped', error);
+        }
+    };
+
     // Update extension icon based on lock state
     const updateExtensionIcon = async (isUnlocked: boolean) => {
         // For now, use the same icons for both states
@@ -113,42 +230,64 @@ export default defineBackground(() => {
         }
     };
 
-    // Update badge based on matching entries for URL
-    const updateBadge = async (url: string, tabId?: number) => {
+    /**
+     * Render one of the three toolbar states (FR-02).
+     *
+     * `offline` shows a red `!`; `locked` clears the count and explains itself in the
+     * tooltip; `matches` shows the number of entries for the current site.
+     */
+    const setBadge = async (state: 'offline' | 'locked' | 'matches', count: number, tabId?: number) => {
         try {
-            // First check if vault is unlocked
-            const isUnlocked = await authApi.isUnlocked();
-
-            // If locked, clear badge and return early (don't call API)
-            if (!isUnlocked) {
-                await chrome.action.setBadgeText({text: '', tabId});
+            if (state === 'offline') {
+                await chrome.action.setBadgeText({text: '!', tabId});
+                await chrome.action.setBadgeBackgroundColor({color: '#dc2626', tabId});
+                await chrome.action.setTitle({title: 'SecureFox · 本地服务未运行', tabId});
                 return;
             }
 
-            // Only fetch entries when unlocked
-            const allEntries = await entriesApi.getEntries();
-            const matchingEntries = findMatchingItems(allEntries, url);
-            const count = matchingEntries.length;
-
-            // Update badge - show count
-            if (count > 0) {
-                await chrome.action.setBadgeText({
-                    text: count.toString(),
-                    tabId
-                });
-                // Use blue color for unlocked state
-                await chrome.action.setBadgeBackgroundColor({
-                    color: '#3b82f6', // Blue
-                    tabId
-                });
-            } else {
+            if (state === 'locked') {
                 await chrome.action.setBadgeText({text: '', tabId});
+                await chrome.action.setTitle({title: 'SecureFox · 密码库已锁定', tabId});
+                return;
             }
-        } catch (error) {
-            console.error('Failed to update badge:', error);
-            // Clear badge on error
-            await chrome.action.setBadgeText({text: '', tabId}).catch(() => {
+
+            await chrome.action.setBadgeText({text: count > 0 ? String(count) : '', tabId});
+            await chrome.action.setBadgeBackgroundColor({color: '#3b82f6', tabId});
+            await chrome.action.setTitle({
+                title: count > 0 ? `SecureFox · ${count} 条匹配` : 'SecureFox',
+                tabId,
             });
+        } catch (error) {
+            console.warn('SecureFox: badge update failed', error);
+        }
+    };
+
+    // Update badge based on matching entries for URL
+    const updateBadge = async (url: string, tabId?: number) => {
+        let status;
+
+        try {
+            status = await authApi.getStatus();
+        } catch (error) {
+            // The only reliable signal that the service is gone: the probe itself failed.
+            await setBadge('offline', 0, tabId);
+            await markServiceOffline();
+            return;
+        }
+
+        await markServiceOnline();
+
+        if (status.locked || !status.sessionValid || !status.vaultExists) {
+            await setBadge('locked', 0, tabId);
+            return;
+        }
+
+        try {
+            const allEntries = await entriesApi.getEntries();
+            await setBadge('matches', findMatchingItems(allEntries, url).length, tabId);
+        } catch (error) {
+            console.warn('SecureFox: entries unavailable for badge', error);
+            await setBadge('locked', 0, tabId);
         }
     };
 

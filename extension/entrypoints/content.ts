@@ -28,15 +28,25 @@ export default defineContentScript({
             );
 
             passwordFields.forEach(passwordField => {
-                // Mark password field as processed (no icon needed)
+                if (passwordField.hasAttribute('data-securefox-processed')) {
+                    return;
+                }
+
                 passwordField.setAttribute('data-securefox-processed', 'true');
 
                 // Find associated username field
                 const usernameField = detectUsernameField(passwordField);
 
-                // Only add username field to list (for icon display)
                 if (usernameField && !usernameField.hasAttribute('data-securefox-processed')) {
+                    usernameField.setAttribute('data-securefox-processed', 'true');
                     fields.push(usernameField);
+                    return;
+                }
+
+                // Two-step login (Google/Microsoft style): step 2 shows only a password
+                // input. Without this branch the page would get no icon at all.
+                if (!usernameField && !passwordField.disabled) {
+                    fields.push(passwordField);
                 }
             });
 
@@ -277,8 +287,28 @@ export default defineContentScript({
         };
 
         // Helper function to fill field with enhanced animation
+        /**
+         * Write a value the way a real keystroke would.
+         *
+         * Assigning `element.value` only moves the DOM property; React/Vue keep their own
+         * state and re-render the field back to empty on the next tick. Going through the
+         * prototype setter makes the framework observe the change.
+         */
+        const setNativeValue = (field: HTMLInputElement, value: string) => {
+            const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+
+            if (descriptor?.set) {
+                descriptor.set.call(field, value);
+            } else {
+                field.value = value;
+            }
+
+            field.dispatchEvent(new Event('input', {bubbles: true}));
+            field.dispatchEvent(new Event('change', {bubbles: true}));
+        };
+
         const fillField = (field: HTMLInputElement, value: string, options: { animate?: boolean; duration?: number } = {}) => {
-            const { animate = true, duration = 300 } = options;
+            const { animate = true } = options;
 
             // Store original styles
             const originalTransition = field.style.transition;
@@ -292,47 +322,25 @@ export default defineContentScript({
             field.style.backgroundColor = '#dbeafe';
             field.style.boxShadow = '0 0 0 3px rgba(59, 130, 246, 0.3)';
 
-            if (animate && value.length > 0) {
-                // Typing animation for better visual feedback
-                let index = 0;
-                const typingSpeed = Math.max(5, Math.min(20, duration / value.length));
+            // PERF: the old character-by-character animation took hundreds of ms and raced
+            // with pages that validate on submit. The value is written in one shot; only
+            // the highlight is still animated.
+            setNativeValue(field, value);
 
-                const typeCharacter = () => {
-                    if (index < value.length) {
-                        field.value = value.substring(0, index + 1);
-                        field.dispatchEvent(new Event('input', {bubbles: true}));
-                        index++;
-                        setTimeout(typeCharacter, typingSpeed);
-                    } else {
-                        // Animation complete, fire change event
-                        field.dispatchEvent(new Event('change', {bubbles: true}));
-
-                        // Remove highlight with fade out
-                        setTimeout(() => {
-                            field.style.backgroundColor = '';
-                            field.style.boxShadow = originalBoxShadow;
-                            setTimeout(() => {
-                                field.style.transition = originalTransition;
-                            }, 300);
-                        }, 200);
-                    }
-                };
-
-                typeCharacter();
-            } else {
-                // No animation, just fill immediately
-                field.value = value;
-                field.dispatchEvent(new Event('input', {bubbles: true}));
-                field.dispatchEvent(new Event('change', {bubbles: true}));
-
-                // Remove highlight
+            if (animate) {
                 setTimeout(() => {
-                    field.style.backgroundColor = '';
+                    field.style.backgroundColor = originalBackgroundColor;
                     field.style.boxShadow = originalBoxShadow;
                     setTimeout(() => {
                         field.style.transition = originalTransition;
                     }, 300);
                 }, 200);
+            } else {
+                // Already filled above; only the highlight restoration is skipped by the
+                // caller asking for no animation.
+                field.style.backgroundColor = originalBackgroundColor;
+                field.style.boxShadow = originalBoxShadow;
+                field.style.transition = originalTransition;
             }
         };
 
@@ -1498,8 +1506,13 @@ export default defineContentScript({
         // Check for pending credentials on page load
         const checkPendingCredentials = async () => {
             try {
-                const result = await chrome.storage.local.get(PENDING_CREDS_KEY);
+                const result = await chrome.storage.session.get(PENDING_CREDS_KEY);
                 const pending = result[PENDING_CREDS_KEY];
+
+                if (pending && pending.expiresAt && Date.now() > pending.expiresAt) {
+                    await chrome.storage.session.remove(PENDING_CREDS_KEY);
+                    return;
+                }
 
                 if (pending && pending.url) {
                     const currentUrl = window.location.href;
@@ -1509,7 +1522,7 @@ export default defineContentScript({
                         // Show save prompt
                         await promptSavePassword(pending);
                         // Clear pending credentials
-                        await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                        await chrome.storage.session.remove(PENDING_CREDS_KEY);
                     }
                 }
             } catch (error) {
@@ -1558,13 +1571,20 @@ export default defineContentScript({
 
             console.log('SecureFox: Captured credentials, storing for later...');
 
-            // Store credentials immediately in case page redirects
-            await chrome.storage.local.set({[PENDING_CREDS_KEY]: credentials});
+            // Keep the captured credentials only for the length of the navigation.
+            // `storage.session` is cleared when the browser closes and is not persisted
+            // to disk, which is the right lifetime for an unconfirmed plaintext password.
+            await chrome.storage.session.set({
+                [PENDING_CREDS_KEY]: {
+                    ...credentials,
+                    expiresAt: Date.now() + 120_000,
+                },
+            });
 
             // Also try to show prompt immediately (will be cancelled if page redirects)
             setTimeout(async () => {
                 await promptSavePassword(credentials);
-                await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                await chrome.storage.session.remove(PENDING_CREDS_KEY);
             }, 100);
         };
 
@@ -1577,13 +1597,50 @@ export default defineContentScript({
                 const credentials = await captureCredentials();
                 if (credentials) {
                     console.log('SecureFox: Submit button clicked, storing credentials...');
-                    await chrome.storage.local.set({[PENDING_CREDS_KEY]: credentials});
+                    // Must match the form-submit path: session storage + TTL, never
+                    // `storage.local`, which persists plaintext to disk (FR-10).
+                    await chrome.storage.session.set({
+                        [PENDING_CREDS_KEY]: {
+                            ...credentials,
+                            expiresAt: Date.now() + 120_000,
+                        },
+                    });
                 }
             }
         };
 
         // Prompt user to save password
+        /** Sites where the user chose "从不" for the save prompt. */
+        const IGNORED_SITES_KEY = 'securefox_ignored_sites';
+
+        const rememberIgnoredSite = async (hostname: string) => {
+            if (!hostname) return;
+            const stored = await chrome.storage.local.get(IGNORED_SITES_KEY);
+            const sites: string[] = Array.isArray(stored[IGNORED_SITES_KEY])
+                ? stored[IGNORED_SITES_KEY]
+                : [];
+
+            if (!sites.includes(hostname)) {
+                sites.push(hostname);
+                await chrome.storage.local.set({[IGNORED_SITES_KEY]: sites});
+            }
+        };
+
+        const isSiteIgnored = async (hostname: string): Promise<boolean> => {
+            if (!hostname) return false;
+            const stored = await chrome.storage.local.get(IGNORED_SITES_KEY);
+            const sites: string[] = Array.isArray(stored[IGNORED_SITES_KEY])
+                ? stored[IGNORED_SITES_KEY]
+                : [];
+            return sites.includes(hostname);
+        };
+
         const promptSavePassword = async (credentials: { username: string; password: string; url: string }) => {
+            // Honour the per-site opt-out before doing any work (AC-10).
+            if (await isSiteIgnored(window.location.hostname)) {
+                return;
+            }
+
             // Check if vault is unlocked before showing prompt
             try {
                 const response = await chrome.runtime.sendMessage({type: MESSAGE_TYPES.GET_STATUS});
@@ -1810,7 +1867,7 @@ export default defineContentScript({
                         showNotification(isUpdate ? '密码已更新' : '密码已保存', 'success');
                         prompt.remove();
                         // Clear stored credentials
-                        await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                        await chrome.storage.session.remove(PENDING_CREDS_KEY);
                     } else {
                         showNotification('保存失败', 'error');
                     }
@@ -1822,24 +1879,81 @@ export default defineContentScript({
 
             // Handle never button
             prompt.querySelector('#sf-never-btn')?.addEventListener('click', async () => {
-                // TODO: Add to never save list
+                // Persist a per-site opt-out so the same prompt never returns here.
+                await rememberIgnoredSite(hostname);
                 prompt.remove();
-                await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                await chrome.storage.session.remove(PENDING_CREDS_KEY);
             });
 
             // Handle close button
             prompt.querySelector('#sf-close-prompt')?.addEventListener('click', async () => {
                 prompt.remove();
-                await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                await chrome.storage.session.remove(PENDING_CREDS_KEY);
             });
 
             // Auto dismiss after 30 seconds
             setTimeout(async () => {
                 if (prompt.parentNode) {
                     prompt.remove();
-                    await chrome.storage.local.remove(PENDING_CREDS_KEY);
+                    await chrome.storage.session.remove(PENDING_CREDS_KEY);
                 }
             }, 30000);
+        };
+
+        /**
+         * Cryptographically strong password, generated locally.
+         *
+         * Done in the content script rather than via the local API so it still works
+         * when the service is stopped, and so no round-trip is needed for a value that
+         * never leaves the page until the user submits it.
+         */
+        const generateStrongPassword = (length = 20): string => {
+            // Ambiguous glyphs (l/1/O/0) are omitted on purpose.
+            const alphabet = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+';
+            const bytes = new Uint32Array(length);
+            crypto.getRandomValues(bytes);
+            return Array.from(bytes, (value) => alphabet[value % alphabet.length]).join('');
+        };
+
+        /**
+         * Attach a generator icon to registration / change-password fields (FR-09).
+         *
+         * `autocomplete="new-password"` is the only reliable signal that a password
+         * field is being *set* rather than *entered*, so it drives this path.
+         */
+        const initNewPasswordIcons = async () => {
+            const fields = document.querySelectorAll<HTMLInputElement>(
+                'input[autocomplete="new-password"]:not([data-securefox-gen])'
+            );
+
+            for (const field of Array.from(fields)) {
+                if (field.disabled || field.readOnly) {
+                    continue;
+                }
+
+                field.setAttribute('data-securefox-gen', 'true');
+                field.setAttribute('data-securefox-processed', 'true');
+
+                const icon = new InlineAutofillIcon(field, () => {
+                    const password = generateStrongPassword(22);
+                    const scope = field.closest('form') ?? document;
+                    const targets = Array.from(
+                        scope.querySelectorAll<HTMLInputElement>('input[autocomplete="new-password"]')
+                    );
+                    const list = targets.length > 0 ? targets : [field];
+
+                    // Fill every new-password input in the form, so the confirmation
+                    // field receives the same value in one click.
+                    for (const target of list) {
+                        fillField(target, password, {animate: false});
+                    }
+
+                    showNotification('已生成并填充强密码', 'success');
+                }, '#10b981');
+
+                fieldIconMap.set(field, icon);
+                icon.show();
+            }
         };
 
         // Initialize inline autofill system
@@ -1859,6 +1973,9 @@ export default defineContentScript({
                 // Create inline icon (only if credentials match)
                 await createInlineIcon(field);
             }
+
+            // Registration / change-password forms get a generator icon.
+            await initNewPasswordIcons();
 
             // Detect and process identity fields
             const identityFields = detectIdentityFields();

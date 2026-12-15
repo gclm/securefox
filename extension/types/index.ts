@@ -47,8 +47,15 @@ export interface Item {
     secureNote?: SecureNoteItem;
     fields?: CustomField[];
     reprompt?: number;
+    passwordHistory?: PasswordHistoryEntry[];
     creationDate: string;
     revisionDate: string;
+}
+
+/** A previously used password (Bitwarden-compatible `passwordHistory` entry). */
+export interface PasswordHistoryEntry {
+    password: string;
+    lastUsedDate: string;
 }
 
 export interface LoginItem {
@@ -95,12 +102,22 @@ export interface CustomField {
     type: FieldType;
 }
 
-// Status response type
+// Status response type (mirrors `GET /api/status`)
+//
+// `status` is the authoritative field: `offline` is decided client-side when this
+// request fails, so the server never returns it.
+export type VaultStatus = 'unconfigured' | 'locked' | 'unlocked';
+
 export interface StatusResponse {
-    locked: boolean;
-    configured: boolean;
+    status: VaultStatus;
+    service: string;
     version: string;
-    vault_exists: boolean;
+    vaultExists: boolean;
+    locked: boolean;
+    sessionValid: boolean;
+    keychainUnlockEnabled?: boolean;
+    lastSync?: string | null;
+    remoteUrl?: string | null;
 }
 
 // API types
@@ -150,14 +167,30 @@ export interface Session {
 }
 
 // Sync types
+export type SyncState =
+    | 'conflicted'
+    | 'error'
+    | 'unconfigured'
+    | 'unknown'
+    | 'diverged'
+    | 'local-ahead'
+    | 'remote-ahead'
+    | 'clean';
+
 export interface SyncStatusResponse {
+    state: SyncState;
     configured: boolean;
-    remote_url: string | null;
-    sync_enabled: boolean;
-    sync_mode: string | null;
-    has_local_changes: boolean | null;
-    has_remote_updates: boolean | null;
-    last_error: string | null;
+    remoteUrl?: string | null;
+    syncEnabled: boolean;
+    syncMode?: string | null;
+    ahead: number;
+    behind: number;
+    dirtyFiles: number;
+    hasLocalChanges: boolean | null;
+    hasRemoteUpdates: boolean | null;
+    conflicts?: string[];
+    lastError?: string | null;
+    lastSync?: string | null;
 }
 
 export interface SyncResponse {

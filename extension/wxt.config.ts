@@ -10,7 +10,9 @@ export default defineConfig({
   manifest: {
     name: 'SecureFox',
     description: 'Local-first password manager with Git synchronization',
-    version: '1.0.0',
+    // Version is intentionally omitted: WXT falls back to package.json, which the
+    // release script bumps together with Cargo.toml (FR-18). A hardcoded value here
+    // silently drifted away from the CLI version.
     permissions: [
       'storage',
       'tabs',

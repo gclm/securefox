@@ -3,7 +3,6 @@ import {FileText, Key, LogOut, Plus, Search, Settings} from 'lucide-react';
 import {Input} from '@/components/ui/input';
 import {useAuthStore, useUIStore, useVaultStore} from '@/store';
 import {EntryList} from '@/components/EntryList';
-import {useKeyboardShortcuts} from '@/hooks/useKeyboardShortcuts';
 import {SettingsView} from '@/components/SettingsView';
 import {AddItemModal} from '@/components/AddItemModal';
 import {LoginDetailView} from '@/components/LoginDetailView';
@@ -18,13 +17,12 @@ interface MainViewProps {
 export const MainView: React.FC<MainViewProps> = ({pendingAddItem, onPendingItemUsed}) => {
     const [showSettings, setShowSettings] = useState(false);
 
-    // 将所有hooks调用移到条件语句之前
-    useKeyboardShortcuts();
     const {lock} = useAuthStore();
     const {
         loadVault,
         searchItems,
         selectFolder,
+        selectedFolder,
         searchQuery,
         folders,
         items,
@@ -122,8 +120,57 @@ export const MainView: React.FC<MainViewProps> = ({pendingAddItem, onPendingItem
                         value={localSearchQuery}
                         onChange={(e) => setLocalSearchQuery(e.target.value)}
                         className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        // Opening the popup already means "I want to find something", so
+                        // focus the field instead of making the user click it first.
+                        autoFocus
                     />
                 </div>
+            </div>
+
+            {/* Favorites and folder filter — the entries were already modelled, they were
+                just unreachable from the popup. */}
+            <div className="flex gap-2 overflow-x-auto bg-gray-50 px-3 pb-2">
+                <button
+                    onClick={() => {
+                        setActiveView('list');
+                        selectFolder(null);
+                    }}
+                    className={`flex-shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        activeView === 'list' && !selectedFolder
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white text-gray-600 border border-gray-200'
+                    }`}
+                >
+                    全部
+                </button>
+
+                <button
+                    onClick={() => setActiveView('favorites')}
+                    className={`flex-shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        activeView === 'favorites'
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-white text-gray-600 border border-gray-200'
+                    }`}
+                >
+                    ★ 收藏
+                </button>
+
+                {folders.map(folder => (
+                    <button
+                        key={folder.id}
+                        onClick={() => {
+                            setActiveView('list');
+                            selectFolder(folder.id);
+                        }}
+                        className={`flex-shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                            selectedFolder === folder.id
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-white text-gray-600 border border-gray-200'
+                        }`}
+                    >
+                        {folder.name}
+                    </button>
+                ))}
             </div>
 
             {/* Main Content Area */}

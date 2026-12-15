@@ -1,11 +1,12 @@
 import React, {useEffect, useState} from 'react';
-import {ArrowLeft, Copy, Edit2, ExternalLink, Eye, EyeOff, Globe, Plus, Save, Trash2, X} from 'lucide-react';
+import {ArrowLeft, ChevronDown, ChevronRight, Copy, Edit2, ExternalLink, Eye, EyeOff, Globe, History, Plus, Save, Trash2, X, Zap} from 'lucide-react';
 import {useUIStore, useVaultStore} from '@/store';
 import {Item} from '@/types';
 import {Input} from '@/components/ui/input';
 import {Label} from '@/components/ui/label';
 import {Button} from '@/components/ui/button';
 import {TOTPCode} from '@/components/TOTPCode';
+import {PasswordGenerator} from '@/components/PasswordGenerator';
 import {browser} from 'wxt/browser';
 
 interface LoginDetailViewProps {
@@ -21,6 +22,9 @@ export const LoginDetailView: React.FC<LoginDetailViewProps> = ({onBack}) => {
     const [showPassword, setShowPassword] = useState(false);
     const [showTOTPSecret, setShowTOTPSecret] = useState(false);
     const [copiedField, setCopiedField] = useState<string | null>(null);
+    const [showGenerator, setShowGenerator] = useState(false);
+    const [showHistory, setShowHistory] = useState(false);
+    const [revealedHistory, setRevealedHistory] = useState<number | null>(null);
 
     const item = items.find(i => i.id === selectedItemId);
 
@@ -284,7 +288,17 @@ export const LoginDetailView: React.FC<LoginDetailViewProps> = ({onBack}) => {
                         </div>
 
                         <div>
-                            <Label htmlFor="edit-password">密码</Label>
+                            <div className="flex items-center justify-between mb-2">
+                                <Label htmlFor="edit-password">密码</Label>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowGenerator(!showGenerator)}
+                                    className="flex items-center gap-1 text-xs text-blue-500 hover:text-blue-600 transition-colors"
+                                >
+                                    <Zap className="w-3 h-3"/>
+                                    {showGenerator ? '隐藏生成器' : '生成密码'}
+                                </button>
+                            </div>
                             <div className="relative">
                                 <Input
                                     id="edit-password"
@@ -306,6 +320,17 @@ export const LoginDetailView: React.FC<LoginDetailViewProps> = ({onBack}) => {
                                     )}
                                 </button>
                             </div>
+
+                            {showGenerator && (
+                                <div className="mt-3 rounded-lg bg-gray-50 p-3">
+                                    <PasswordGenerator
+                                        onUsePassword={(password) => {
+                                            setForm((previous) => ({...previous, password}));
+                                            setShowGenerator(false);
+                                        }}
+                                    />
+                                </div>
+                            )}
                         </div>
 
                         <div>
@@ -508,6 +533,64 @@ export const LoginDetailView: React.FC<LoginDetailViewProps> = ({onBack}) => {
                                 <p className="text-gray-800 font-mono break-all">
                                     {showPassword ? item.login.password : '••••••••••••'}
                                 </p>
+                            </div>
+                        )}
+
+                        {/* Password history */}
+                        {item.passwordHistory && item.passwordHistory.length > 0 && (
+                            <div className="bg-white rounded-xl p-4 border border-gray-200">
+                                <button
+                                    onClick={() => setShowHistory(!showHistory)}
+                                    className="flex w-full items-center justify-between"
+                                >
+                                    <span className="flex items-center gap-2 text-xs text-gray-500">
+                                        <History className="h-3.5 w-3.5"/>
+                                        密码历史 ({item.passwordHistory.length})
+                                    </span>
+                                    {showHistory ? (
+                                        <ChevronDown className="h-4 w-4 text-gray-400"/>
+                                    ) : (
+                                        <ChevronRight className="h-4 w-4 text-gray-400"/>
+                                    )}
+                                </button>
+
+                                {showHistory && (
+                                    <ul className="mt-3 space-y-2 border-t border-gray-100 pt-3">
+                                        {item.passwordHistory.slice(0, 5).map((entry, index) => (
+                                            <li
+                                                key={`${entry.lastUsedDate}-${index}`}
+                                                className="flex items-center justify-between gap-2"
+                                            >
+                                                <span className="break-all font-mono text-sm text-gray-700">
+                                                    {revealedHistory === index ? entry.password : '••••••••'}
+                                                </span>
+                                                <div className="flex flex-shrink-0 items-center gap-1">
+                                                    <span className="text-xs text-gray-400">
+                                                        {new Date(entry.lastUsedDate).toLocaleDateString()}
+                                                    </span>
+                                                    <button
+                                                        onClick={() => setRevealedHistory(revealedHistory === index ? null : index)}
+                                                        className="rounded-lg p-1.5 transition-colors hover:bg-gray-100"
+                                                        title="显示/隐藏"
+                                                    >
+                                                        {revealedHistory === index ? (
+                                                            <EyeOff className="h-4 w-4 text-gray-400"/>
+                                                        ) : (
+                                                            <Eye className="h-4 w-4 text-gray-400"/>
+                                                        )}
+                                                    </button>
+                                                    <button
+                                                        onClick={() => handleCopy(entry.password, '历史密码')}
+                                                        className="rounded-lg p-1.5 transition-colors hover:bg-gray-100"
+                                                        title="复制"
+                                                    >
+                                                        <Copy className="h-4 w-4 text-gray-400"/>
+                                                    </button>
+                                                </div>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                )}
                             </div>
                         )}
 

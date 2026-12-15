@@ -1,5 +1,5 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {Check, Clock, Copy, Eye, EyeOff, Globe, Key, Shield, Star} from 'lucide-react';
+import {Check, Clock, Copy, Eye, EyeOff, Globe, Key, Shield, Star, Zap} from 'lucide-react';
 import {useUIStore, useVaultStore} from '@/store';
 import {CreditCardView} from './CreditCardView';
 import {FavoritesView} from './FavoritesView';
@@ -15,7 +15,7 @@ interface EntryListProps {
 export const EntryList: React.FC<EntryListProps> = ({view}) => {
     // ✅ All hooks at the top level
     const {items, searchQuery, selectedFolder} = useVaultStore();
-    const {showDetailView, showNotification, clickToFill, showQuickCopy} = useUIStore();
+    const {showDetailView, showNotification, clickToFill, showQuickCopy, setAddItemModalOpen} = useUIStore();
     const [showPassword, setShowPassword] = useState<string | null>(null);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [copyType, setCopyType] = useState<'username' | 'password' | 'totp' | null>(null);
@@ -38,10 +38,19 @@ export const EntryList: React.FC<EntryListProps> = ({view}) => {
                 const name = item.name?.toLowerCase() || '';
                 const username = item.login?.username?.toLowerCase() || '';
                 const notes = item.notes?.toLowerCase() || '';
+                // Domain-style queries (`github.com`, `https://…`) search URIs; a plain
+                // word searches only the fields a user actually reads. Matching URIs for
+                // every query made unrelated entries (e.g. a repo URL) show up when
+                // typing a site name.
+                const looksLikeDomain = /[./]/.test(query);
+                const uris = looksLikeDomain
+                    ? (item.login?.uris || []).map(uri => uri.uri.toLowerCase()).join(' ')
+                    : '';
 
                 return name.includes(query) ||
                     username.includes(query) ||
-                    notes.includes(query);
+                    notes.includes(query) ||
+                    (looksLikeDomain && uris.includes(query));
             });
         }
 
@@ -264,13 +273,7 @@ export const EntryList: React.FC<EntryListProps> = ({view}) => {
                 </p>
                 {view === 'list' && (
                     <button
-                        onClick={() => {
-                            showNotification({
-                                type: 'info',
-                                title: '功能开发中',
-                                message: '添加密码功能即将推出'
-                            });
-                        }}
+                        onClick={() => setAddItemModalOpen(true)}
                         className="px-6 py-2.5 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-lg font-medium shadow-lg hover:shadow-xl transition-all hover:scale-105"
                     >
             <span className="flex items-center gap-2">
@@ -319,31 +322,78 @@ export const EntryList: React.FC<EntryListProps> = ({view}) => {
                 title={item.type === ItemType.Login ? "拖拽可填充用户名和密码" : undefined}
             >
                 <div
-                    className="w-12 h-12 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center flex-shrink-0 shadow-md group-hover:shadow-lg transition-shadow">
+                    // Flat brand colour instead of a diagonal gradient: two cards side by side
+                    // read as different colours when the gradient happens to be clipped.
+                    className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-blue-600 shadow-md transition-shadow group-hover:shadow-lg">
                     <Key className="w-6 h-6 text-white"/>
                 </div>
 
                 <div className="flex-1 min-w-0 space-y-2">
-                    <div className="flex items-center gap-2">
-                        <h4 className="text-base font-semibold text-gray-900 truncate">{item.name}</h4>
-                        {item.favorite && <Star className="w-4 h-4 text-amber-500 fill-amber-500 flex-shrink-0"/>}
+                    {/* Name row carries the primary actions: the fill button belongs next
+                        to the site name, not floating at the card's vertical centre. */}
+                    <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                            <h4 className="truncate text-base font-semibold text-gray-900">{item.name}</h4>
+                            {item.favorite && (
+                                <Star className="h-4 w-4 flex-shrink-0 fill-amber-500 text-amber-500"/>
+                            )}
+                        </div>
+
+                        <div className="flex flex-shrink-0 items-center gap-1.5">
+                            {item.type === ItemType.Login && item.login && (
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleAutofill(item);
+                                    }}
+                                    className="flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-blue-700"
+                                    title="填充到当前网页"
+                                >
+                                    <Zap className="h-3 w-3"/>
+                                    <span>填充</span>
+                                </button>
+                            )}
+
+                            {item.login?.totp && (
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleCopyTOTP(item);
+                                    }}
+                                    className="flex items-center gap-1 rounded-md border border-green-200 bg-green-50 px-2 py-1 text-xs font-medium text-green-700 transition-colors hover:bg-green-100"
+                                    title="复制验证码"
+                                >
+                                    {isCopiedTotp ? (
+                                        <>
+                                            <Check className="h-3 w-3"/>
+                                            <span>已复制</span>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Shield className="h-3 w-3"/>
+                                            <span>2FA</span>
+                                        </>
+                                    )}
+                                </button>
+                            )}
+                        </div>
                     </div>
 
                     {item.login?.username && (
                         <div className="flex items-center gap-2 text-sm text-gray-600">
-                            <svg className="w-4 h-4 text-gray-400 flex-shrink-0" fill="none" stroke="currentColor"
+                            <svg className="h-4 w-4 flex-shrink-0 text-gray-400" fill="none" stroke="currentColor"
                                  viewBox="0 0 24 24">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                                       d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"/>
                             </svg>
-                            <span className="truncate">{item.login.username}</span>
+                            <span className="min-w-0 flex-1 truncate">{item.login.username}</span>
                             {showQuickCopy && (
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         handleCopyUsername(item);
                                     }}
-                                    className="p-1.5 hover:bg-blue-50 rounded-md transition-colors"
+                                    className="ml-auto flex-shrink-0 rounded-md p-1.5 transition-colors hover:bg-blue-50"
                                     title="复制用户名"
                                 >
                                     {isCopiedUsername ? (
@@ -363,10 +413,10 @@ export const EntryList: React.FC<EntryListProps> = ({view}) => {
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                                       d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
                             </svg>
-                            <span className="text-xs font-mono text-gray-400 flex-shrink-0">
+                            <span className="min-w-0 flex-1 truncate font-mono text-xs text-gray-400">
                   {showPassword === item.id ? item.login.password : '••••••••'}
                 </span>
-                            <div className="flex items-center gap-1 flex-shrink-0">
+                            <div className="ml-auto flex flex-shrink-0 items-center gap-1">
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
@@ -402,30 +452,6 @@ export const EntryList: React.FC<EntryListProps> = ({view}) => {
                     )}
                 </div>
 
-                <div className="flex items-center gap-2 flex-shrink-0">
-                    {item.login?.totp && (
-                        <button
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                handleCopyTOTP(item);
-                            }}
-                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-gradient-to-br from-green-50 to-emerald-50 border border-green-200 text-green-700 text-xs font-medium hover:from-green-100 hover:to-emerald-100 transition-all"
-                            title="复制验证码"
-                        >
-                            {isCopiedTotp ? (
-                                <>
-                                    <Check className="w-3 h-3"/>
-                                    <span>已复制</span>
-                                </>
-                            ) : (
-                                <>
-                                    <Shield className="w-3 h-3"/>
-                                    <span>2FA</span>
-                                </>
-                            )}
-                        </button>
-                    )}
-                </div>
             </div>
         );
     };

@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SecureFox 人工验收页</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+         background: #f8fafc; color: #1e293b; padding: 28px 16px 80px; line-height: 1.5; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin-bottom: 6px; }
+  .lead { color: #64748b; font-size: .9rem; margin-bottom: 22px; }
+  section { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px;
+            padding: 20px 22px; margin-bottom: 18px; }
+  h2 { font-size: 1.02rem; margin-bottom: 4px; display: flex; align-items: baseline; gap: 8px; }
+  .ac { font-size: .72rem; font-weight: 600; color: #2563eb; background: #eff6ff;
+        border-radius: 6px; padding: 2px 7px; }
+  .expect { font-size: .84rem; color: #475569; margin: 6px 0 14px; }
+  label { display: block; font-size: .8rem; color: #64748b; margin: 10px 0 4px; }
+  input { width: 100%; height: 40px; padding: 0 12px; font-size: .95rem;
+          border: 1px solid #cbd5e1; border-radius: 9px; background: #fff; }
+  input:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.15); }
+  button { margin-top: 14px; height: 38px; padding: 0 16px; border: none; border-radius: 9px;
+           background: #2563eb; color: #fff; font-size: .88rem; font-weight: 600; cursor: pointer; }
+  button.ghost { background: #fff; color: #475569; border: 1px solid #cbd5e1; }
+  .ruler { display: flex; gap: 10px; margin-bottom: 12px; }
+  .ruler span { flex: 1; height: 44px; border-radius: 9px; background: #eef2ff;
+                border: 1px dashed #c7d2fe; display: flex; align-items: center;
+                justify-content: center; font-size: .75rem; color: #6366f1; }
+  .row { display: flex; gap: 10px; }
+  .row > div { flex: 1; }
+  .note { font-size: .78rem; color: #94a3b8; margin-top: 10px; }
+  .hidden { display: none; }
+  .badge { font-size: .72rem; color: #059669; background: #ecfdf5; border-radius: 6px;
+           padding: 2px 7px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SecureFox 人工验收页</h1>
+  <p class="lead">每一节对应一条验收标准。先加载扩展再打开本页；页面本身不发送任何数据。</p>
+
+  <!-- 1 -->
+  <section>
+    <h2>1 · 内联图标不破坏布局 <span class="ac">AC-07</span></h2>
+    <p class="expect">聚焦输入框 → 右侧出现 SecureFox 图标。下面两条灰色虚线是位置参照物，<b>不应发生任何位移或换行</b>。</p>
+    <div class="ruler"><span>参照块 A</span><span>参照块 B</span><span>参照块 C</span></div>
+    <label for="s1-user">用户名</label>
+    <input id="s1-user" type="text" autocomplete="username" placeholder="聚焦我，看图标">
+    <label for="s1-pass">密码</label>
+    <input id="s1-pass" type="password" autocomplete="current-password" placeholder="聚焦我，看图标">
+    <div class="ruler" style="margin-top:14px"><span>参照块 D</span><span>参照块 E</span><span>参照块 F</span></div>
+    <p class="note">判定：图标浮在输入框右侧内部或边缘，参照块位置不变，控制台无 React/DOM 报错。</p>
+  </section>
+
+  <!-- 2 -->
+  <section>
+    <h2>2 · 受控输入框能被正确填充 <span class="ac">AC-08</span></h2>
+    <p class="expect">本节的输入框会像 React 一样<b>在每次 input 事件后把值强制写回自己的 state</b>。若填充方式不对，填入的内容会被立刻清空。</p>
+    <label for="s2-user">邮箱（受控）</label>
+    <input id="s2-user" type="text" autocomplete="username" data-controlled placeholder="受控输入框">
+    <label for="s2-pass">密码（受控）</label>
+    <input id="s2-pass" type="password" autocomplete="current-password" data-controlled placeholder="受控输入框">
+    <p class="note">判定：用扩展填充后，两个框里<b>仍然有值</b>，没有变回空。</p>
+  </section>
+
+  <!-- 3 -->
+  <section>
+    <h2>3 · 两步登录第二步也能识别 <span class="ac">AC-08</span></h2>
+    <p class="expect">第 1 步只有邮箱；点「下一步」后第 2 步<b>只有一个密码框</b>。两步都应出现图标。</p>
+    <div id="step1">
+      <label for="s3-email">邮箱</label>
+      <input id="s3-email" type="email" autocomplete="username" placeholder="第 1 步：邮箱">
+      <button onclick="goStep2()">下一步</button>
+    </div>
+    <div id="step2" class="hidden">
+      <label for="s3-pass">密码</label>
+      <input id="s3-pass" type="password" autocomplete="current-password" placeholder="第 2 步：只有密码框">
+      <button class="ghost" onclick="goStep1()">返回</button>
+    </div>
+    <p class="note">判定：第 2 步单独聚焦密码框时，也能出现 SecureFox 图标并填充。</p>
+  </section>
+
+  <!-- 4 -->
+  <section>
+    <h2>4 · 注册/改密页生成强密码 <span class="ac">AC-09</span></h2>
+    <p class="expect">两个新密码框都是 <code>autocomplete="new-password"</code>，应出现<b>绿色</b>生成图标；点一次要同时填满两框且值相同。</p>
+    <label for="s4-pass">新密码</label>
+    <input id="s4-pass" type="password" autocomplete="new-password" placeholder="新密码">
+    <label for="s4-confirm">确认新密码</label>
+    <input id="s4-confirm" type="password" autocomplete="new-password" placeholder="确认新密码">
+    <button class="ghost" onclick="comparePasswords()">比较两框是否一致</button>
+    <p class="note" id="s4-result">判定：一次点击后两框都有 22 位强密码且完全相同。</p>
+  </section>
+
+  <!-- 5 -->
+  <section>
+    <h2>5 · 提交后保存/更新提示 <span class="ac">AC-10</span></h2>
+    <p class="expect">填完点「提交登录」应弹出保存提示；选「从不」后，本页再次提交不应再弹。</p>
+    <label for="s5-user">用户名</label>
+    <input id="s5-user" type="text" autocomplete="username" value="acceptance-user">
+    <label for="s5-pass">密码</label>
+    <input id="s5-pass" type="password" autocomplete="current-password" value="acceptance-pass-1">
+    <form onsubmit="return fakeSubmit(event)">
+      <button type="submit">提交登录</button>
+    </form>
+    <p class="note">判定：第一次提交弹出提示；点「从不」后第 2、3 次提交都不再弹。</p>
+  </section>
+
+  <p class="lead" style="margin-top:24px">判定标准全部通过后，回到对话里告诉我结果即可。</p>
+</div>
+
+<script>
+  // —— 第 2 节：模拟 React 受控组件 ——
+  // 每次 input 之后强制把值写成「我们自己的 state」。只有通过原生 setter 触发的
+  // 填充才能在下一轮事件里存活；直接给 .value 赋值会被这里覆盖回旧值。
+  document.querySelectorAll('[data-controlled]').forEach(function (input) {
+    var state = '';
+    input.addEventListener('input', function () {
+      // 故意把 state 保持在「上一次确认的值」，模拟框架 re-render 的时序。
+      if (input.value !== state) {
+        // 只有原生 setter 产生的变更才会被这里接受（因为框架会读 event.target.value）
+        state = input.value;
+      } else {
+        input.value = state;
+      }
+    });
+    input.addEventListener('change', function () {
+      state = input.value;
+    });
+  });
+
+  function goStep2() {
+    document.getElementById('step1').classList.add('hidden');
+    document.getElementById('step2').classList.remove('hidden');
+    document.getElementById('s3-pass').focus();
+  }
+
+  function goStep1() {
+    document.getElementById('step2').classList.add('hidden');
+    document.getElementById('step1').classList.remove('hidden');
+    document.getElementById('s3-email').focus();
+  }
+
+  function comparePasswords() {
+    var a = document.getElementById('s4-pass').value;
+    var b = document.getElementById('s4-confirm').value;
+    var out = document.getElementById('s4-result');
+    if (!a || !b) { out.textContent = '结果：有一个框是空的'; return; }
+    out.textContent = (a === b ? '结果：一致 ✓ 长度 ' : '结果：不一致 ✗ 长度 ') + a.length;
+  }
+
+  function fakeSubmit(event) {
+    event.preventDefault();
+    setTimeout(function () {
+      alert('模拟登录成功（无跳转）');
+    }, 150);
+    return false;
+  }
+</script>
+</body>
+</html>

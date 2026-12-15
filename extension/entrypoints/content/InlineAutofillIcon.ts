@@ -10,6 +10,12 @@ export class InlineAutofillIcon {
   private isVisible: boolean = false;
   private color: string;
 
+  /** Fixed-position shadow host, appended to <html> and never inside the page form. */
+  private host: HTMLDivElement | null = null;
+  private shadow: ShadowRoot | null = null;
+  /** Stable handler reference so listeners can be removed again. */
+  private readonly track = () => this.reposition();
+
   constructor(inputElement: HTMLInputElement, onClick: () => void, color: string = '#3b82f6') {
     this.inputElement = inputElement;
     this.onClick = onClick;
@@ -226,58 +232,75 @@ export class InlineAutofillIcon {
   show(): void {
     if (this.isVisible) return;
 
-    // 获取输入框的父容器
-    const parent = this.inputElement.parentElement;
-    if (!parent) return;
+    const rect = this.inputElement.getBoundingClientRect();
+    // Hidden inputs (or inputs in a collapsed section) have no usable box.
+    if (rect.width === 0 && rect.height === 0) return;
 
-    // 检查父容器的定位方式
-    const parentStyle = window.getComputedStyle(parent);
-    const inputStyle = window.getComputedStyle(this.inputElement);
-    
-    // 确定插入位置
-    let targetContainer: HTMLElement;
-    
-    if (parentStyle.position !== 'static') {
-      // 父容器有定位，图标相对父容器定位
-      targetContainer = parent;
-    } else if (inputStyle.position !== 'static') {
-      // 输入框自身有定位，图标相对输入框定位
-      this.inputElement.style.position = 'relative';
-      targetContainer = this.inputElement.parentElement!;
-    } else {
-      // 都是 static，给输入框包裹一个相对定位的容器
-      const wrapper = document.createElement('div');
-      wrapper.style.position = 'relative';
-      wrapper.style.display = 'inline-block';
-      wrapper.style.width = '100%';
-      
-      // 替换输入框位置
-      parent.insertBefore(wrapper, this.inputElement);
-      wrapper.appendChild(this.inputElement);
-      
-      targetContainer = wrapper;
-    }
+    this.ensureHost();
+    this.reposition();
 
-    // 计算图标位置（相对于输入框）
-    const inputRect = this.inputElement.getBoundingClientRect();
-    const containerRect = targetContainer.getBoundingClientRect();
-    
-    // 设置图标位置为相对于输入框右侧
-    this.iconButton.style.position = 'absolute';
-    this.iconButton.style.right = '8px';
-    this.iconButton.style.top = '50%';
-    this.iconButton.style.transform = 'translateY(-50%)';
-    
-    // 插入图标到容器
-    targetContainer.appendChild(this.iconButton);
-
-    // 显示动画
     requestAnimationFrame(() => {
       this.iconButton.style.opacity = '1';
       this.iconButton.style.pointerEvents = 'auto';
     });
 
     this.isVisible = true;
+  }
+
+  /**
+   * Create the shadow host on first use.
+   *
+   * The icon must never be inserted into the page's own form markup: wrapping or
+   * reparenting an <input> breaks React/Vue reconciliation and shifts layouts. A
+   * fixed host under <html> keeps the host DOM byte-for-byte unchanged.
+   */
+  private ensureHost(): void {
+    if (this.host) return;
+
+    const host = document.createElement('div');
+    host.setAttribute('data-securefox-icon-host', 'true');
+    host.style.cssText =
+      'position:fixed;top:0;left:0;width:0;height:0;z-index:2147483646;pointer-events:none;';
+
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    // Inside a fixed host the button is positioned in viewport coordinates.
+    this.iconButton.style.position = 'fixed';
+    this.iconButton.style.right = 'auto';
+    this.iconButton.style.top = 'auto';
+    this.iconButton.style.transform = 'none';
+    this.iconButton.style.pointerEvents = 'auto';
+
+    shadow.appendChild(this.iconButton);
+    (document.documentElement || document.body).appendChild(host);
+
+    this.host = host;
+    this.shadow = shadow;
+
+    window.addEventListener('scroll', this.track, true);
+    window.addEventListener('resize', this.track, true);
+  }
+
+  /** Align the button with the input's right edge, hiding it when scrolled away. */
+  private reposition(): void {
+    const rect = this.inputElement.getBoundingClientRect();
+
+    const visible =
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.bottom > 0 &&
+      rect.top < window.innerHeight &&
+      rect.right > 0 &&
+      rect.left < window.innerWidth;
+
+    if (!visible) {
+      this.iconButton.style.display = 'none';
+      return;
+    }
+
+    this.iconButton.style.display = 'flex';
+    this.iconButton.style.left = `${rect.right - 26}px`;
+    this.iconButton.style.top = `${rect.top + rect.height / 2 - 12}px`;
   }
 
   /**
@@ -290,9 +313,7 @@ export class InlineAutofillIcon {
     this.iconButton.style.pointerEvents = 'none';
 
     setTimeout(() => {
-      if (this.iconButton.parentNode) {
-        this.iconButton.parentNode.removeChild(this.iconButton);
-      }
+      this.iconButton.style.display = 'none';
       this.isVisible = false;
     }, 200);
   }
@@ -301,9 +322,15 @@ export class InlineAutofillIcon {
    * 移除图标
    */
   destroy(): void {
-    if (this.iconButton.parentNode) {
-      this.iconButton.parentNode.removeChild(this.iconButton);
+    window.removeEventListener('scroll', this.track, true);
+    window.removeEventListener('resize', this.track, true);
+
+    if (this.host?.parentNode) {
+      this.host.parentNode.removeChild(this.host);
     }
+
+    this.host = null;
+    this.shadow = null;
     this.isVisible = false;
   }
 
@@ -325,14 +352,8 @@ export class InlineAutofillIcon {
    * 更新图标位置
    */
   updatePosition(): void {
-    if (!this.isVisible) return;
-
-    const rect = this.inputElement.getBoundingClientRect();
-    const parentRect = this.inputElement.offsetParent?.getBoundingClientRect();
-
-    if (parentRect) {
-      this.iconButton.style.top = `${rect.top - parentRect.top + rect.height / 2}px`;
-      this.iconButton.style.right = `${parentRect.right - rect.right + 8}px`;
+    if (this.isVisible) {
+      this.reposition();
     }
   }
 }

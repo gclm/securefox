@@ -143,8 +143,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
     useEffect(() => {
         getSyncStatus().then(status => {
             setSyncStatus(status);
-            if (status.remote_url) {
-                setRemoteUrlInput(status.remote_url);
+            if (status.remoteUrl) {
+                setRemoteUrlInput(status.remoteUrl);
             }
         }).catch(() => {
             // Silent fail - sync may not be configured
@@ -210,7 +210,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
         if (!syncStatus) {
             return '获取状态中...';
         }
-        if (!syncStatus.remote_url) {
+        if (!syncStatus.remoteUrl) {
             return '未配置远程';
         }
         return '同步就绪';
@@ -303,10 +303,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
                 {
                     icon: Cloud,
                     label: '远程地址',
-                    description: syncStatus?.remote_url || '未配置',
+                    description: syncStatus?.remoteUrl || '未配置',
                     action: () => {
-                        if (syncStatus?.remote_url) {
-                            setRemoteUrlInput(syncStatus.remote_url);
+                        if (syncStatus?.remoteUrl) {
+                            setRemoteUrlInput(syncStatus.remoteUrl);
                         }
                         setShowRemoteUrlModal(true);
                     }
@@ -327,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack}) => {
                 {
                     icon: Info,
                     label: '同步状态',
-                    description: syncError || (syncStatus?.last_error) || '正常',
+                    description: syncError || (syncStatus?.lastError) || '正常',
                     disabled: true
                 }
             ]
