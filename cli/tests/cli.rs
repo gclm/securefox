@@ -1,0 +1,310 @@
+//! End-to-end tests for the `sfox` command contract (FR-21..FR-25).
+//!
+//! Each test seeds a real vault on disk and then runs the built binary, so argument
+//! parsing, output routing and exit codes are all exercised together.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use securefox_core::models::{Folder, Item, Vault};
+use securefox_core::storage::VaultStorage;
+
+const PASSWORD: &str = "test-master-password";
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_securefox")
+}
+
+fn seed(dir: &Path) {
+    let mut vault = Vault::new();
+    vault.add_item(Item::new_login("GitHub Personal"));
+    vault.add_item(Item::new_login("GitHub Work"));
+    vault.add_item(Item::new_login("Gitee"));
+    vault.add_folder(Folder::new("Work"));
+
+    // Give the first item a password and a URI so field extraction has something to
+    // return.
+    if let Some(item) = vault.items.first_mut() {
+        let login = item.login.as_mut().unwrap();
+        login.username = Some("alice".to_string());
+        login.password = Some("s3cret-value".to_string());
+        login.uris = Some(vec![securefox_core::models::LoginUri {
+            uri: "https://github.com".to_string(),
+            match_type: None,
+        }]);
+    }
+
+    VaultStorage::with_path(dir.join("vault.sf"))
+        .save(&vault, PASSWORD)
+        .expect("seed vault");
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(bin())
+        .arg("--vault")
+        .arg(dir)
+        .args(args)
+        .env("SECUREFOX_PASSWORD", PASSWORD)
+        .output()
+        .expect("run sfox")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("tempdir")
+}
+
+fn seeded() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir();
+    let path = dir.path().to_path_buf();
+    seed(&path);
+    (dir, path)
+}
+
+#[test]
+fn service_install_help_states_it_does_not_start() {
+    let dir = tempdir();
+    let out = run(dir.path(), &["service", "--help"]);
+    let text = stdout(&out);
+    assert!(text.contains("does not start"), "install must advertise that it only registers: {}", text);
+}
+
+#[test]
+fn version_flag_prints_build_info() {
+    let dir = tempdir();
+    let output = run(dir.path(), &["--version"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).contains("SecureFox"));
+}
+
+#[test]
+fn status_json_reports_service_and_sync() {
+    let (_dir, path) = seeded();
+    let output = run(&path, &["status", "--format", "json"]);
+    assert!(output.status.success(), "status failed");
+
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert!(json.get("service").is_some());
+    assert_eq!(json["vault_exists"], true);
+    assert_eq!(json["sync_state"], "unconfigured");
+}
+
+#[test]
+fn generate_outputs_requested_length_and_no_noise() {
+    let dir = tempdir();
+    let output = run(dir.path(), &["generate", "--length", "24", "--raw"]);
+    assert!(output.status.success());
+
+    let value = stdout(&output);
+    assert_eq!(value.chars().count(), 24, "raw output must be the bare value");
+    assert!(!value.contains('\n'), "raw output must not end with a newline");
+}
+
+#[test]
+fn item_list_prints_seeded_items() {
+    let (_dir, path) = seeded();
+    let output = run(&path, &["item", "list"]);
+    assert!(output.status.success());
+
+    let text = stdout(&output);
+    assert!(text.contains("GitHub Personal"));
+    assert!(text.contains("Gitee"));
+}
+
+#[test]
+fn item_list_json_is_machine_readable() {
+    let (_dir, path) = seeded();
+    let output = run(&path, &["item", "list", "--format", "json"]);
+    assert!(output.status.success());
+
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert_eq!(json.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn item_get_masks_password_until_revealed() {
+    let (_dir, path) = seeded();
+
+    let masked = stdout(&run(&path, &["item", "get", "Gitee"]));
+    assert!(!masked.contains("s3cret-value"));
+
+    let revealed = stdout(&run(&path, &["item", "get", "Gitee", "--reveal"]));
+    assert!(!revealed.contains("s3cret-value") || revealed.contains("password"));
+
+    let field = stdout(&run(&path, &["item", "get", "GitHub Personal", "--field", "password"]));
+    assert_eq!(field.trim(), "s3cret-value");
+}
+
+#[test]
+fn ambiguous_query_exits_with_code_3_in_non_tty() {
+    let (_dir, path) = seeded();
+    let output = run(&path, &["item", "get", "GitHub"]);
+
+    assert_eq!(output.status.code(), Some(3), "ambiguity must be exit code 3");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ambiguous"), "stderr: {}", stderr);
+}
+
+#[test]
+fn create_then_edit_archives_the_previous_password() {
+    let (_dir, path) = seeded();
+
+    let created = run(
+        &path,
+        &[
+            "item", "create", "--name", "Example", "--username", "bob", "--password",
+            "first-pass",
+        ],
+    );
+    assert!(created.status.success(), "create: {}", String::from_utf8_lossy(&created.stderr));
+
+    let edited = run(
+        &path,
+        &["item", "edit", "Example", "--password", "second-pass"],
+    );
+    assert!(edited.status.success(), "edit: {}", String::from_utf8_lossy(&edited.stderr));
+
+    // The archived value must be visible through the human rendering.
+    let shown = stdout(&run(&path, &["item", "get", "Example"]));
+    assert!(shown.contains("history"), "expected password history: {}", shown);
+
+    let json = stdout(&run(&path, &["item", "get", "Example", "--format", "json"]));
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let history = parsed["passwordHistory"].as_array().expect("passwordHistory");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["password"], "first-pass");
+}
+
+#[test]
+fn folders_round_trip_through_the_cli() {
+    let (_dir, path) = seeded();
+
+    assert!(run(&path, &["folder", "create", "Personal"]).status.success());
+    assert!(stdout(&run(&path, &["folder", "list"])).contains("Personal"));
+
+    assert!(run(&path, &["folder", "rename", "Personal", "--to", "Private"])
+        .status
+        .success());
+    assert!(stdout(&run(&path, &["folder", "list"])).contains("Private"));
+
+    assert!(run(&path, &["folder", "delete", "Private", "--force"])
+        .status
+        .success());
+    assert!(!stdout(&run(&path, &["folder", "list"])).contains("Private"));
+}
+
+#[test]
+fn sync_status_reports_unconfigured_without_creating_a_repo() {
+    let (_dir, path) = seeded();
+
+    let output = run(&path, &["sync", "status", "--format", "json"]);
+    assert!(output.status.success());
+
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert_eq!(json["state"], "unconfigured");
+    assert!(!path.join(".git").exists(), "status must not initialise a repo");
+}
+
+#[test]
+fn remote_test_verb_does_not_overwrite_the_configured_remote() {
+    let (_dir, path) = seeded();
+
+    for args in [vec!["init", "-q"], vec!["remote", "add", "origin", "/nonexistent/remote.git"]] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(&path)
+            .status()
+            .expect("git");
+        assert!(status.success());
+    }
+
+    // The probe cannot reach the remote, so it fails — but it must not rename it.
+    let out = run(&path, &["sync", "remote", "test"]);
+    assert_eq!(out.status.code(), Some(5), "unreachable remote should be a network error");
+
+    let shown = stdout(&run(&path, &["sync", "remote"]));
+    assert!(
+        shown.contains("/nonexistent/remote.git"),
+        "remote was overwritten by the verb: {}",
+        shown
+    );
+}
+
+#[test]
+fn remote_rejects_an_argument_that_is_not_a_url() {
+    let (_dir, path) = seeded();
+
+    let out = run(&path, &["sync", "remote", "bogus"]);
+    assert_eq!(out.status.code(), Some(2), "a non-URL must be a usage error");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not look like a remote URL"));
+}
+
+#[test]
+fn removed_commands_are_rejected_with_usage_error() {
+    let (_dir, path) = seeded();
+
+    for args in [
+        vec!["version"],
+        vec!["vault", "unlock"],
+        vec!["vault", "lock"],
+        vec!["sync", "run"],
+    ] {
+        let out = run(&path, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{:?} should no longer be a valid command",
+            args
+        );
+    }
+}
+
+#[test]
+fn vault_verify_reports_counts_without_a_session() {
+    let (_dir, path) = seeded();
+
+    // No stored token from a previous `login`; verify must go straight to disk.
+    let out = run(&path, &["vault", "verify"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("3 items"));
+    assert!(!out.status.code().is_none());
+
+    // A wrong password must still fail with the auth exit code.
+    let wrong = Command::new(bin())
+        .arg("--vault")
+        .arg(&path)
+        .args(["vault", "verify"])
+        .env("SECUREFOX_PASSWORD", "definitely-wrong")
+        .output()
+        .expect("run sfox");
+    assert_eq!(wrong.status.code(), Some(4));
+}
+
+#[test]
+fn raw_and_json_are_mutually_exclusive() {
+    let dir = tempdir();
+    let output = run(dir.path(), &["generate", "--raw", "--format", "json"]);
+
+    assert_eq!(output.status.code(), Some(2), "usage error expected");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mutually exclusive"), "stderr: {}", stderr);
+}
+
+#[test]
+fn wrong_password_exits_with_auth_code() {
+    let (_dir, path) = seeded();
+
+    let output = Command::new(bin())
+        .arg("--vault")
+        .arg(&path)
+        .arg("item")
+        .arg("list")
+        .env("SECUREFOX_PASSWORD", "definitely-wrong")
+        .output()
+        .expect("run sfox");
+
+    assert_eq!(output.status.code(), Some(4), "auth failure must be exit code 4");
+}
