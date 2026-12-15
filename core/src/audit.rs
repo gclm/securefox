@@ -230,7 +230,23 @@ pub fn classify_weak(password: &str) -> Option<&'static str> {
     }
 }
 
+/// Concurrent in-flight HIBP requests. Eight keeps a 100-password vault under ~40s on
+/// a 3s round trip without tripping the per-client rate limit.
+pub const BREACH_CONCURRENCY: usize = 8;
+
+/// Progress emitted while a streaming audit runs. `Finding` events arrive as each HIBP
+/// response lands, so a UI can show results before the whole scan finishes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuditEvent {
+    Progress { done: usize, total: usize },
+    Finding(Finding),
+}
+
 /// Run the configured checks. Pure with respect to the vault: nothing is mutated.
+///
+/// Offline checks run first; breach lookups are then issued concurrently (bounded by
+/// `BREACH_CONCURRENCY`), deduplicated by SHA-1 so reused passwords cost one request.
 pub fn run_audit(vault: &Vault, options: &AuditOptions, lookup: &dyn BreachLookup) -> std::result::Result<AuditReport, String> {
     let wants = |c: Check| options.checks.contains(&c);
     let items: Vec<&Item> = vault.items.iter().filter(|i| i.login.is_some()).collect();
@@ -240,7 +256,9 @@ pub fn run_audit(vault: &Vault, options: &AuditOptions, lookup: &dyn BreachLooku
     let mut stale = Vec::new();
     let mut no_2fa = Vec::new();
     let mut by_password: HashMap<String, Vec<ReuseMember>> = HashMap::new();
-    let mut seen: HashMap<String, Option<u64>> = HashMap::new();
+    // `(sha1, item_id)` in vault order, one per item with a password when the breach
+    // check is on; deduplicated when the lookups are issued.
+    let mut to_lookup: Vec<(String, String)> = Vec::new();
 
     for item in &items {
         let login = item.login.as_ref().expect("filtered");
@@ -295,17 +313,33 @@ pub fn run_audit(vault: &Vault, options: &AuditOptions, lookup: &dyn BreachLooku
         }
 
         if wants(Check::Breached) && !options.offline && has_password {
-            let hash = sha1_hex(password);
-            let count = match seen.get(&hash) {
-                Some(cached) => *cached,
-                None => {
-                    let found = lookup.count(&hash)?;
-                    seen.insert(hash, found);
-                    found
-                }
-            };
-            if let Some(count) = count {
-                breached.push(finding(Severity::High, Check::Breached, format!("出现在 {} 次泄露中", count)));
+            to_lookup.push((sha1_hex(password), item.id.clone()));
+        }
+    }
+
+    // ---- Breach lookups: concurrent, deduplicated by hash ----
+    if !to_lookup.is_empty() {
+        let by_id: HashMap<&str, &Item> = items.iter().map(|i| (i.id.as_str(), *i)).collect();
+        let mut unique: Vec<String> = to_lookup.iter().map(|(h, _)| h.clone()).collect();
+        unique.sort();
+        unique.dedup();
+        let counts = lookup_concurrent(lookup, &unique)?;
+
+        // Vault order is preserved so the report is stable across runs.
+        for (hash, item_id) in &to_lookup {
+            if let Some(Some(count)) = counts.get(hash.as_str()) {
+                let item = by_id[item_id.as_str()];
+                let login = item.login.as_ref().expect("filtered");
+                let site = login.uris.as_ref().and_then(|u| u.first()).and_then(|u| domain_of(&u.uri)).unwrap_or_else(|| "-".to_string());
+                breached.push(Finding {
+                    severity: Severity::High,
+                    kind: Check::Breached,
+                    item_id: item.id.clone(),
+                    item_name: item.name.clone(),
+                    site,
+                    username: login.username.clone().unwrap_or_default(),
+                    detail: format!("出现在 {} 次泄露中", count),
+                });
             }
         }
     }
@@ -319,6 +353,146 @@ pub fn run_audit(vault: &Vault, options: &AuditOptions, lookup: &dyn BreachLooku
 
     let breach_lookup = if options.offline || !wants(Check::Breached) { LookupMode::Off } else { LookupMode::HibpKAnonymity };
     let mut report = AuditReport { scanned: items.len(), total: 0, breached, reused, weak, stale, no_2fa, breach_lookup };
+    report.total = report.total();
+    Ok(report)
+}
+
+/// Issue lookups for `hashes` with at most `BREACH_CONCURRENCY` in flight.
+fn lookup_concurrent(
+    lookup: &dyn BreachLookup,
+    hashes: &[String],
+) -> std::result::Result<HashMap<String, Option<u64>>, String> {
+    run_workers(lookup, hashes, &mut |_| {})
+}
+
+/// Shared worker pool for both the plain and the streaming path. `on_done` runs on the
+/// calling thread after each response lands, in arrival order, so it need not be `Send`.
+///
+/// `std::thread::scope` keeps this dependency-free (core has no tokio). Work is pulled
+/// from a shared queue so one slow response never idles a slot. The first error aborts
+/// the batch: a partial breach report is worse than none.
+fn run_workers(
+    lookup: &dyn BreachLookup,
+    hashes: &[String],
+    on_done: &mut dyn FnMut(usize),
+) -> std::result::Result<HashMap<String, Option<u64>>, String> {
+    let queue: std::sync::Mutex<std::collections::VecDeque<&str>> =
+        std::sync::Mutex::new(hashes.iter().map(|h| h.as_str()).collect());
+    let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Option<u64>)>();
+
+    let results = std::thread::scope(|scope| {
+        let workers = hashes.len().min(BREACH_CONCURRENCY).max(1);
+        for _ in 0..workers {
+            let worker_tx = tx.clone();
+            let queue = &queue;
+            let first_error = &first_error;
+            scope.spawn(move || {
+                let tx = worker_tx;
+                loop {
+                    if first_error.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let next = { queue.lock().unwrap().pop_front() };
+                    let Some(hash) = next else { break };
+                    match lookup.count(hash) {
+                        Ok(count) => {
+                            if tx.send((hash.to_string(), count)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let mut slot = first_error.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        // Dropping the scope's sender lets `rx` reach EOF once every worker exits.
+        drop(tx);
+
+        // Drain inside the scope so progress is reported as responses land.
+        let mut results: HashMap<String, Option<u64>> = HashMap::new();
+        let mut done = 0usize;
+        for (hash, count) in rx {
+            results.insert(hash, count);
+            done += 1;
+            on_done(done);
+        }
+        results
+    });
+
+    if let Some(error) = first_error.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(results)
+}
+
+/// Same checks as [`run_audit`], but `on_event` is called as the scan progresses so a
+/// caller can stream progress over a socket. The returned report equals the plain one;
+/// only the timing of side effects differs.
+pub fn run_audit_streaming(
+    vault: &Vault,
+    options: &AuditOptions,
+    lookup: &dyn BreachLookup,
+    on_event: &mut dyn FnMut(AuditEvent),
+) -> std::result::Result<AuditReport, String> {
+    let wants_breach = !options.offline && options.checks.contains(&Check::Breached);
+
+    // Offline half first so the caller can render it immediately.
+    let mut offline_options = options.clone();
+    offline_options.checks.retain(|c| *c != Check::Breached);
+    let mut report = run_audit(vault, &offline_options, lookup)?;
+    if !wants_breach {
+        return Ok(report);
+    }
+
+    let items: Vec<&Item> = vault.items.iter().filter(|i| i.login.is_some()).collect();
+    let mut to_lookup: Vec<(String, String)> = items
+        .iter()
+        .filter_map(|item| {
+            let login = item.login.as_ref()?;
+            let password = login.password.as_deref()?;
+            (!password.is_empty()).then(|| (sha1_hex(password), item.id.clone()))
+        })
+        .collect();
+    let mut unique: Vec<String> = to_lookup.iter().map(|(h, _)| h.clone()).collect();
+    unique.sort();
+    unique.dedup();
+    let total = unique.len();
+    on_event(AuditEvent::Progress { done: 0, total });
+
+    let by_id: HashMap<&str, &Item> = items.iter().map(|i| (i.id.as_str(), *i)).collect();
+    let counts = run_workers(lookup, &unique, &mut |done| {
+        on_event(AuditEvent::Progress { done, total });
+    })?;
+
+    // Vault order for a stable report; one Finding per affected item.
+    to_lookup.sort_by_key(|(_, id)| items.iter().position(|i| i.id == *id).unwrap_or(usize::MAX));
+    for (hash, item_id) in &to_lookup {
+        if let Some(Some(count)) = counts.get(hash.as_str()) {
+            let item = by_id[item_id.as_str()];
+            let login = item.login.as_ref().expect("filtered");
+            let site = login.uris.as_ref().and_then(|u| u.first()).and_then(|u| domain_of(&u.uri)).unwrap_or_else(|| "-".to_string());
+            let finding = Finding {
+                severity: Severity::High,
+                kind: Check::Breached,
+                item_id: item.id.clone(),
+                item_name: item.name.clone(),
+                site,
+                username: login.username.clone().unwrap_or_default(),
+                detail: format!("出现在 {} 次泄露中", count),
+            };
+            on_event(AuditEvent::Finding(finding.clone()));
+            report.breached.push(finding);
+        }
+    }
+
+    report.breach_lookup = LookupMode::HibpKAnonymity;
     report.total = report.total();
     Ok(report)
 }
@@ -479,5 +653,82 @@ mod tests {
     struct PanickingLookup;
     impl BreachLookup for PanickingLookup {
         fn count(&self, _: &str) -> std::result::Result<Option<u64>, String> { panic!("lookup must not run when offline") }
+    }
+
+    /// Sleeps on every call so wall-clock proves concurrency rather than correctness.
+    struct SlowLookup(std::time::Duration, std::sync::atomic::AtomicUsize);
+
+    impl BreachLookup for SlowLookup {
+        fn count(&self, _: &str) -> std::result::Result<Option<u64>, String> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.0);
+            Ok(None)
+        }
+    }
+
+    fn many_items(n: usize) -> Vault {
+        let mut vault = Vault::new();
+        for i in 0..n {
+            vault.add_item(login(&format!("id{i}"), &format!("Item{i}"), "u", &format!("pw-{i}-Abc!xyz"), &[], false));
+        }
+        vault
+    }
+
+    #[test]
+    fn breach_lookups_run_concurrently() {
+        // 16 distinct passwords x 150ms = 2.4s serial; 8-wide concurrency ~0.3s.
+        let vault = many_items(16);
+        let lookup = SlowLookup(std::time::Duration::from_millis(150), Default::default());
+        let opts = AuditOptions { checks: vec![Check::Breached], offline: false, min_age_days: 365 };
+        let start = std::time::Instant::now();
+        run_audit(&vault, &opts, &lookup).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(lookup.1.load(std::sync::atomic::Ordering::SeqCst), 16, "one lookup per distinct password");
+        assert!(elapsed < std::time::Duration::from_millis(1000), "16 lookups took {elapsed:?}; they are not running concurrently");
+    }
+
+    #[test]
+    fn streaming_reports_progress_as_responses_land() {
+        let vault = many_items(4);
+        let lookup = SlowLookup(std::time::Duration::from_millis(120), Default::default());
+        let opts = AuditOptions { checks: vec![Check::Breached], offline: false, min_age_days: 365 };
+        let mut events = 0usize;
+        let mut saw_done1 = false;
+        run_audit_streaming(&vault, &opts, &lookup, &mut |e| {
+            events += 1;
+            if matches!(e, AuditEvent::Progress { done: 1, .. }) {
+                saw_done1 = true;
+            }
+        })
+        .unwrap();
+        // Progress{0} + one Progress per response (4). No findings: SlowLookup returns None.
+        assert_eq!(events, 5, "initial + one progress per response");
+        assert!(saw_done1, "the first per-response progress event must arrive");
+    }
+
+    #[test]
+    fn streaming_report_matches_non_streaming() {
+        let leaked = "password";
+        let mut corpus = std::collections::HashMap::new();
+        corpus.insert(sha1_hex(leaked), 65_763u64);
+        let mut vault = many_items(6);
+        vault.add_item(login("x", "Leaked", "u", leaked, &[], false));
+        let lookup = FakeLookup(corpus);
+        let opts = AuditOptions::default();
+        let plain = run_audit(&vault, &opts, &lookup).unwrap();
+        let streamed = run_audit_streaming(&vault, &opts, &lookup, &mut |_| {}).unwrap();
+        assert_eq!(plain, streamed, "streaming must not change the report");
+    }
+
+    #[test]
+    fn lookup_error_aborts_the_batch() {
+        struct Failing;
+        impl BreachLookup for Failing {
+            fn count(&self, _: &str) -> std::result::Result<Option<u64>, String> { Err("network down".into()) }
+        }
+        let vault = many_items(5);
+        let opts = AuditOptions { checks: vec![Check::Breached], offline: false, min_age_days: 365 };
+        let err = run_audit(&vault, &opts, &Failing).unwrap_err();
+        assert!(err.contains("network down"), "got {err}");
     }
 }
