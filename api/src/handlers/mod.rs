@@ -751,7 +751,7 @@ pub mod audit_impl {
     use axum::extract::{Query, State};
     use axum::Json;
     use securefox_core::audit::{AuditOptions, AuditReport, Check, HibpLookup, NoLookup};
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
 
     #[derive(Deserialize, Default)]
     pub struct AuditQuery {
@@ -762,29 +762,32 @@ pub mod audit_impl {
         pub min_age: Option<u32>,
     }
 
-    /// `GET /api/audit` — read-only password health report over the in-memory vault.
-    ///
-    /// The HIBP call is blocking HTTP, so the whole audit runs on a blocking thread
-    /// against a vault snapshot; the async runtime is never parked on the network.
-    pub async fn audit(
-        State(state): State<AppState>,
-        Query(query): Query<AuditQuery>,
-    ) -> Result<Json<AuditReport>> {
-        let vault = state.get_vault().ok_or(ApiError::Unauthorized)?;
-
+    fn options_from(query: &AuditQuery) -> Result<AuditOptions> {
         let checks = match query.only.as_deref() {
-            None => securefox_core::audit::Check::ALL.to_vec(),
+            None => Check::ALL.to_vec(),
             Some(spec) => {
                 Check::parse_many(spec)
                     .ok_or_else(|| ApiError::BadRequest(format!("unknown check in {:?}", spec)))?
             }
         };
         let offline = matches!(query.offline.as_deref(), Some("1" | "true"));
+        Ok(AuditOptions { checks, offline, min_age_days: query.min_age.unwrap_or(365) })
+    }
 
-        let options = AuditOptions { checks, offline, min_age_days: query.min_age.unwrap_or(365) };
+    /// `GET /api/audit` — complete report in one response.
+    ///
+    /// Fine for the CLI and for `offline=1`. An online run over a large vault can take
+    /// tens of seconds; clients that need to show progress use the streaming form
+    /// (`POST /api/audit?stream=1` + the WebSocket).
+    pub async fn audit(
+        State(state): State<AppState>,
+        Query(query): Query<AuditQuery>,
+    ) -> Result<Json<AuditReport>> {
+        let vault = state.get_vault().ok_or(ApiError::Unauthorized)?;
+        let options = options_from(&query)?;
 
         let report = tokio::task::spawn_blocking(move || {
-            let report = if offline {
+            let report = if options.offline {
                 securefox_core::audit::run_audit(&vault, &options, &NoLookup)
             } else {
                 securefox_core::audit::run_audit(&vault, &options, &HibpLookup::new())
@@ -795,6 +798,104 @@ pub mod audit_impl {
         .map_err(|e| ApiError::Internal(format!("audit task panicked: {}", e)))??;
 
         Ok(Json(report))
+    }
+
+    /// Response of the streaming form.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AuditStart {
+        pub task_id: String,
+        /// Everything the four offline checks found; render this immediately.
+        pub offline: AuditReport,
+        /// One-shot ticket for `GET /ws?ticket=…`. Bound to `task_id`, expires in 60s.
+        pub ws_ticket: String,
+    }
+
+    /// `POST /api/audit` — start a streaming run.
+    ///
+    /// Returns the offline half at once plus a task id and a WebSocket ticket. The
+    /// breach half runs in the background and publishes progress/findings on the
+    /// task's broadcast channel. `offline=1` short-circuits: nothing to stream.
+    pub async fn audit_start(
+        State(state): State<AppState>,
+        Query(query): Query<AuditQuery>,
+    ) -> Result<Json<AuditStart>> {
+        let vault = state.get_vault().ok_or(ApiError::Unauthorized)?;
+        let options = options_from(&query)?;
+
+        let (task_id, tx) = state.open_audit_task();
+        let ticket = state.issue_ws_ticket(&task_id);
+
+        // Offline half runs now so the response already carries the four local checks.
+        let mut offline_options = options.clone();
+        offline_options.checks.retain(|c| *c != Check::Breached);
+        offline_options.offline = true;
+        let offline_vault = vault.clone();
+        let offline_options_clone = offline_options.clone();
+        let offline = tokio::task::spawn_blocking(move || {
+            securefox_core::audit::run_audit(&offline_vault, &offline_options_clone, &NoLookup)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("audit task panicked: {}", e)))?
+        .map_err(|e| ApiError::Internal(format!("audit failed: {}", e)))?;
+
+        if options.offline || !options.checks.contains(&Check::Breached) {
+            // Nothing to stream; release the task so it is not left dangling.
+            state.close_audit_task(&task_id);
+            let mut full = offline;
+            full.breach_lookup = securefox_core::audit::LookupMode::Off;
+            return Ok(Json(AuditStart { task_id, offline: full, ws_ticket: ticket }));
+        }
+
+        // Breach half in the background. The cancel flag is checked between lookups by
+        // the wrapper lookup so a closed popup stops spending HIBP quota.
+        let cancel = state.audit_cancel_flag(&task_id).expect("just opened");
+        let state_for_task = state.clone();
+        let task_id_for_task = task_id.clone();
+        let event_tx = tx.clone();
+        tokio::spawn(async move {
+            // No "audit.started" here: the task may begin before any subscriber exists,
+            // and broadcast only delivers to subscribers present at send time. The
+            // WebSocket handler emits it after subscribing so it is always the first event.
+            let blocking_tx = event_tx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let lookup = CancelableLookup { inner: HibpLookup::new(), cancel };
+                securefox_core::audit::run_audit_streaming(&vault, &options, &lookup, &mut |event| {
+                    let _ = blocking_tx.send(serde_json::to_value(&event).unwrap_or_default());
+                })
+            })
+            .await;
+
+            match result {
+                Ok(Ok(report)) => {
+                    let _ = event_tx.send(serde_json::json!({ "type": "audit.done", "report": report }));
+                }
+                Ok(Err(error)) => {
+                    let _ = event_tx.send(serde_json::json!({ "type": "audit.error", "message": error }));
+                }
+                Err(join) => {
+                    let _ = event_tx.send(serde_json::json!({ "type": "audit.error", "message": format!("audit task panicked: {join}") }));
+                }
+            }
+            state_for_task.close_audit_task(&task_id_for_task);
+        });
+
+        Ok(Json(AuditStart { task_id, offline, ws_ticket: ticket }))
+    }
+
+    /// HIBP lookup that checks a cancel flag before each request.
+    struct CancelableLookup {
+        inner: HibpLookup,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl securefox_core::audit::BreachLookup for CancelableLookup {
+        fn count(&self, hash: &str) -> std::result::Result<Option<u64>, String> {
+            if self.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("cancelled".to_string());
+            }
+            self.inner.count(hash)
+        }
     }
 }
 
@@ -1087,19 +1188,95 @@ pub mod keychain {
 }
 
 pub mod websocket {
-    use axum::extract::ws::{WebSocket, WebSocketUpgrade};
-    use axum::response::Response;
+    use crate::{ApiError, AppState, Result};
+    use axum::{
+        extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Query, State},
+        response::Response,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use serde::Deserialize;
+    use std::time::Duration;
 
-    pub async fn websocket_handler(ws: WebSocketUpgrade) -> Response {
-        ws.on_upgrade(handle_socket)
+    #[derive(Deserialize)]
+    pub struct WsQuery {
+        /// One-shot ticket from `POST /api/audit`. Redeemed on connect; never reused.
+        pub ticket: Option<String>,
     }
 
-    async fn handle_socket(mut socket: WebSocket) {
-        // Placeholder WebSocket handler
-        while let Some(msg) = socket.recv().await {
-            if msg.is_err() {
-                break;
+    /// `GET /ws?ticket=…` — subscribe to one audit task's event stream.
+    ///
+    /// Auth is a single-use ticket rather than the session token: browsers cannot set
+    /// headers on `WebSocket`, and the 30-minute session token must not end up in a URL.
+    /// When the socket closes the task is cancelled so no further HIBP requests go out.
+    pub async fn websocket_handler(
+        State(state): State<AppState>,
+        Query(query): Query<WsQuery>,
+        ws: WebSocketUpgrade,
+    ) -> Result<Response> {
+        let ticket = query.ticket.ok_or_else(|| ApiError::Unauthorized)?;
+        let task_id = state.redeem_ws_ticket(&ticket).ok_or(ApiError::Unauthorized)?;
+        let events = state.audit_subscribe(&task_id).ok_or(ApiError::Unauthorized)?;
+
+        Ok(ws.on_upgrade(move |socket| async move {
+            let mut socket = socket;
+            // Acknowledge the subscription first, so a client can key its UI off it.
+            let _ = socket.send(Message::Text(serde_json::json!({ "type": "audit.started" }).to_string())).await;
+            handle_socket(socket, state, task_id, events).await
+        }))
+    }
+
+    async fn handle_socket(
+        socket: WebSocket,
+        state: AppState,
+        task_id: String,
+        mut events: tokio::sync::broadcast::Receiver<serde_json::Value>,
+    ) {
+        // Half-close detection: a client that goes away (popup closed) errors on recv.
+        let (mut sender, mut receiver) = socket.split();
+        let mut client_gone = false;
+
+        loop {
+            tokio::select! {
+                maybe_event = events.recv() => {
+                    match maybe_event {
+                        Ok(event) => {
+                            let text = event.to_string();
+                            if sender.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
+                            // Terminal events end the subscription; the server closes too.
+                            if event["type"].as_str().is_some_and(|t| t == "audit.done" || t == "audit.error") {
+                                let _ = sender.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            // The client was too slow; tell it rather than silently drop findings.
+                            let _ = sender.send(Message::Text(format!("{{\"type\":\"audit.error\",\"message\":\"client lagged, {n} events dropped\"}}"))).await;
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                maybe_frame = receiver.next() => {
+                    match maybe_frame {
+                        Some(Ok(Message::Close(_))) | None => { client_gone = true; break; }
+                        Some(Ok(_)) => {}, // ping/pong and stray frames are ignored
+                        Some(Err(_)) => { client_gone = true; break; }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    if sender.send(Message::Ping(vec![])).await.is_err() {
+                        client_gone = true;
+                        break;
+                    }
+                }
             }
+        }
+
+        if client_gone {
+            // Free the worker: it checks the flag before each lookup.
+            state.cancel_audit(&task_id);
         }
     }
 }

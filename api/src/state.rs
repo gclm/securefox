@@ -45,7 +45,26 @@ pub struct AppState {
     pub push_tx: tokio::sync::mpsc::UnboundedSender<String>,
     /// Receiving end, taken exactly once when the worker starts.
     push_rx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>>,
+
+    /// Live audit runs: a task id -> event fan-out. Subscribers (the WebSocket) join
+    /// late and still receive everything emitted after they joined.
+    pub audit_tasks: Arc<RwLock<HashMap<String, tokio::sync::broadcast::Sender<serde_json::Value>>>>,
+    /// Cooperative cancel flag per task, checked between HIBP lookups.
+    pub audit_cancel: Arc<RwLock<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    /// One-shot WebSocket tickets. A ticket is bound to one task, expires after
+    /// `WS_TICKET_TTL`, and is consumed on first use so it never appears twice in logs.
+    pub ws_tickets: Arc<RwLock<HashMap<String, WsTicket>>>,
 }
+
+/// How long a WebSocket ticket stays redeemable.
+pub const WS_TICKET_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+pub struct WsTicket {
+    pub task_id: String,
+    pub expires_at: Instant,
+}
+
 
 impl AppState {
     pub fn new(vault_path: PathBuf, unlock_timeout: Duration) -> Self {
@@ -62,7 +81,55 @@ impl AppState {
             align_min_interval: Duration::from_secs(15),
             push_tx,
             push_rx: Arc::new(Mutex::new(Some(push_rx))),
+            audit_tasks: Arc::new(RwLock::new(HashMap::new())),
+            audit_cancel: Arc::new(RwLock::new(HashMap::new())),
+            ws_tickets: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Mint a one-shot ticket that redeems to `task_id` on the WebSocket.
+    pub fn issue_ws_ticket(&self, task_id: &str) -> String {
+        let ticket = uuid::Uuid::new_v4().to_string();
+        self.ws_tickets.write().insert(
+            ticket.clone(),
+            WsTicket { task_id: task_id.to_string(), expires_at: Instant::now() + WS_TICKET_TTL },
+        );
+        ticket
+    }
+
+    /// Redeem a ticket exactly once. `None` when unknown, expired or already used.
+    pub fn redeem_ws_ticket(&self, ticket: &str) -> Option<String> {
+        let mut tickets = self.ws_tickets.write();
+        let entry = tickets.remove(ticket)?;
+        (entry.expires_at > Instant::now()).then_some(entry.task_id)
+    }
+
+    /// Register a new audit task and return its event sender.
+    pub fn open_audit_task(&self) -> (String, tokio::sync::broadcast::Sender<serde_json::Value>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, _) = tokio::sync::broadcast::channel(256);
+        self.audit_tasks.write().insert(id.clone(), tx.clone());
+        self.audit_cancel.write().insert(id.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        (id, tx)
+    }
+
+    pub fn audit_cancel_flag(&self, task_id: &str) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.audit_cancel.read().get(task_id).cloned()
+    }
+
+    pub fn cancel_audit(&self, task_id: &str) {
+        if let Some(flag) = self.audit_cancel_flag(task_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub fn audit_subscribe(&self, task_id: &str) -> Option<tokio::sync::broadcast::Receiver<serde_json::Value>> {
+        self.audit_tasks.read().get(task_id).map(tokio::sync::broadcast::Sender::subscribe)
+    }
+
+    pub fn close_audit_task(&self, task_id: &str) {
+        self.audit_tasks.write().remove(task_id);
+        self.audit_cancel.write().remove(task_id);
     }
 
     /// Hand the push receiver to the background worker (called once at startup).

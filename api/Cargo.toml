@@ -17,6 +17,8 @@ securefox-core.workspace = true
 
 # Web framework
 axum = { version = "0.7", features = ["ws"] }
+# Split WebSocket into sink/stream halves (already in the tree via axum).
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tower = { version = "0.4", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 hyper = { version = "1.0", features = ["full"] }
@@ -57,4 +59,6 @@ chrono = "0.4"
 
 [dev-dependencies]
 tokio-test = "0.4"
+# Real-socket WebSocket tests (already in the tree).
+tokio-tungstenite = "0.21"
 tempfile = "3.8"

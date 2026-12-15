@@ -18,7 +18,7 @@ use std::time::Duration;
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
-    trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
+    trace::{DefaultOnResponse, TraceLayer},
     LatencyUnit,
 };
 
@@ -141,7 +141,7 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
         .route("/items/:id", delete(handlers::items::delete_item))
         // TOTP routes
         .route("/items/:id/totp", get(handlers::totp::get_totp))
-        .route("/audit", get(handlers::audit::audit))
+        .route("/audit", get(handlers::audit::audit).post(handlers::audit::audit_start))
         // Generator routes
         .route(
             "/generate/password",
@@ -178,7 +178,9 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
     // + state entry point so clients never observe a torn state between two calls.
 
     // WebSocket route for real-time updates
-    let ws_routes = Router::new().route("/ws", get(handlers::websocket::websocket_handler));
+    let ws_routes = Router::new()
+        .route("/ws", get(handlers::websocket::websocket_handler))
+        .with_state(state.clone());
 
     // Combine all routes
     Router::new()
@@ -188,7 +190,15 @@ pub fn create_app(vault_path: PathBuf, unlock_timeout: Duration) -> Router {
             ServiceBuilder::new()
                 .layer(
                     TraceLayer::new_for_http()
-                        .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+                        // Record method + path only. Query strings never reach a span,
+                        // so the one-shot WebSocket ticket in `?ticket=` stays out of logs.
+                        .make_span_with(|request: &axum::http::Request<_>| {
+                            tracing::info_span!(
+                                "http",
+                                method = %request.method(),
+                                path = %request.uri().path(),
+                            )
+                        })
                         .on_response(
                             DefaultOnResponse::new()
                                 .level(tracing::Level::INFO)

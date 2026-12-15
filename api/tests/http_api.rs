@@ -10,6 +10,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use securefox_core::models::{Folder, Item, Vault};
 use securefox_core::storage::VaultStorage;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "test-master-password";
@@ -400,4 +402,114 @@ async fn audit_rejects_an_unknown_check() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+// ---- streaming audit + WebSocket ticket (PLAN-003) ----
+
+/// Bind the router on a random loopback port and return (addr, handle).
+async fn serve(dir: &Path) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let router = app(dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (addr, handle)
+}
+
+/// Minimal HTTP/1.1 request over a raw TCP stream, so tests need no HTTP client crate.
+/// Returns `(status, json body)`; a non-JSON body yields `Value::Null`.
+async fn http(addr: std::net::SocketAddr, method: &str, path: &str, token: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(), body
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let status = StatusCode::from_u16(text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap()).unwrap();
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
+}
+
+async fn unlock_over_http(addr: std::net::SocketAddr) -> String {
+    let (_, body) = http(addr, "POST", "/api/unlock", "", &format!("{{\"password\":\"{}\"}}", PASSWORD)).await;
+    body["token"].as_str().expect("token").to_string()
+}
+
+#[tokio::test]
+async fn ws_without_or_bad_ticket_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let (addr, handle) = serve(dir.path()).await;
+
+    for query in ["", "?ticket=not-a-real-ticket"] {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET /ws{query} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf)).await.unwrap_or(Ok(0)).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 401"), "expected 401 for {query:?}, got: {}", head.lines().next().unwrap_or(""));
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn post_audit_returns_offline_report_and_a_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let (addr, handle) = serve(dir.path()).await;
+    let token = unlock_over_http(addr).await;
+
+    let (status, body) = http(addr, "POST", "/api/audit", &token, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = body["taskId"].as_str().expect("taskId").to_string();
+    let ticket = body["wsTicket"].as_str().expect("wsTicket").to_string();
+    assert!(!task_id.is_empty() && !ticket.is_empty());
+    // The offline half is already complete in the response.
+    assert_eq!(body["offline"]["scanned"], 3);
+    assert_eq!(body["offline"]["reused"].as_array().unwrap().len(), 1);
+    assert_eq!(body["offline"]["weak"].as_array().unwrap().len(), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ws_streams_audit_events_and_ticket_is_single_use() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_audit_vault(dir.path());
+    let (addr, handle) = serve(dir.path()).await;
+    let token = unlock_over_http(addr).await;
+
+    let (_, body) = http(addr, "POST", "/api/audit?only=breached", &token, "").await;
+    let ticket = body["wsTicket"].as_str().unwrap().to_string();
+
+    let url = format!("ws://{addr}/ws?ticket={ticket}");
+    let (ws, _) = tokio_tungstenite::connect_async(&url).await.expect("upgrade should succeed");
+    let (mut sink, mut stream) = ws.split();
+    sink.send(tokio_tungstenite::tungstenite::Message::Text("{}".into())).await.unwrap();
+
+    // Expect audit.started, then a terminal event (done, or error if HIBP is unreachable).
+    let mut saw_started = false;
+    let mut saw_terminal = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, stream.next()).await {
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match v["type"].as_str().unwrap_or("") {
+                "audit.started" => saw_started = true,
+                "audit.done" | "audit.error" => { saw_terminal = true; break; }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_started, "audit.started must be the first event");
+    assert!(saw_terminal, "stream must end with done or error");
+
+    // The same ticket must not open a second socket.
+    let again = tokio_tungstenite::connect_async(&url).await;
+    assert!(again.is_err(), "ticket must be single-use");
+    handle.abort();
 }
