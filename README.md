@@ -50,22 +50,22 @@ Download the latest release for your platform from [GitHub Releases](https://git
 ```bash
 # Intel (x86_64)
 curl -L https://github.com/gclm/securefox/releases/latest/download/securefox-x86_64-apple-darwin.tar.gz | tar xz
-sudo mv securefox /usr/local/bin/
+install -d ~/.local/bin && install -m755 securefox ~/.local/bin/ && ln -sf securefox ~/.local/bin/sfox
 
 # Apple Silicon (aarch64)
 curl -L https://github.com/gclm/securefox/releases/latest/download/securefox-aarch64-apple-darwin.tar.gz | tar xz
-sudo mv securefox /usr/local/bin/
+install -d ~/.local/bin && install -m755 securefox ~/.local/bin/ && ln -sf securefox ~/.local/bin/sfox
 ```
 
 **Linux:**
 ```bash
 # x86_64
 curl -L https://github.com/gclm/securefox/releases/latest/download/securefox-x86_64-unknown-linux-gnu.tar.gz | tar xz
-sudo mv securefox /usr/local/bin/
+install -d ~/.local/bin && install -m755 securefox ~/.local/bin/ && ln -sf securefox ~/.local/bin/sfox
 
 # ARM64
 curl -L https://github.com/gclm/securefox/releases/latest/download/securefox-aarch64-unknown-linux-gnu.tar.gz | tar xz
-sudo mv securefox /usr/local/bin/
+install -d ~/.local/bin && install -m755 securefox ~/.local/bin/ && ln -sf securefox ~/.local/bin/sfox
 ```
 
 **Windows:**

@@ -19,20 +19,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # 构建和安装（推荐用于日常开发）
-make update          # 停止服务、构建发布版、安装、重启服务
-make dev             # 快速更新（跳过服务停止）
-make install         # 首次安装到 /usr/local/bin
+make update          # 停止服务、构建发布版、安装到 ~/.local/bin、重启 launchd
+make dev             # 快速更新（不动服务）
+make install         # 首次安装到 ~/.local/bin（免 sudo），同时创建 sfox 软链
 
 # 测试和质量检查
 make test            # 运行所有测试
 make fmt             # 格式化代码
 cargo clippy --all-targets --all-features -- -D warnings
 
-# 服务管理（安装后）
-securefox service start     # 启动 API 守护进程
-securefox service stop      # 停止服务
-securefox service status    # 查看状态
-securefox service enable    # 安开机自启（macOS launchd）
+# 服务管理（安装后）—— 唯一支持 launchd，已移除 brew services
+sfox service install        # 注册并启动 launchd agent（开机自启）
+sfox service start          # 启动
+sfox service stop           # 停止
+sfox service status         # launchd 状态 + API 探测
+sfox service logs -f        # 跟踪 service.log / service.err
 ```
 
 ### 浏览器扩展开发
