@@ -91,6 +91,33 @@ impl ConfigManager {
         self.save(&config)
     }
 
+    /// Record the timestamp of a successful sync.
+    ///
+    /// Kept in the config file (not the vault) so `GET /api/status` can report it
+    /// without needing an unlocked vault.
+    pub fn update_last_sync_at(
+        &self,
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let mut config = self.load()?;
+        config.last_sync_at = Some(timestamp);
+        self.save(&config)
+    }
+
+    /// Persist the keychain-unlock opt-in flag (FR-16).
+    pub fn update_keychain_enabled(&self, enabled: bool) -> Result<()> {
+        let mut config = self.load()?;
+        config.keychain_unlock_enabled = Some(enabled);
+        self.save(&config)
+    }
+
+    /// Read the keychain-unlock opt-in flag; absent means disabled.
+    pub fn keychain_unlock_enabled(&self) -> bool {
+        self.load()
+            .map(|config| config.keychain_unlock_enabled.unwrap_or(false))
+            .unwrap_or(false)
+    }
+
     /// Update sync config
     pub fn update_sync_config(&self, sync_config: Option<crate::models::SyncConfig>) -> Result<()> {
         let mut config = self.load()?;

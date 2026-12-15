@@ -91,11 +91,9 @@ impl VaultStorage {
         let contents = serde_json::to_string_pretty(&encrypted_vault)?;
         fs::write(&self.vault_path, contents)?;
 
-        // Trigger git sync if enabled and configured for PushOnChange
-        #[cfg(feature = "git")]
-        if trigger_sync {
-            self.try_auto_sync(vault)?;
-        }
+        // `trigger_sync` is intentionally ignored: persistence must not perform git
+        // work. Callers that want a commit/push do it explicitly (see FR-13).
+        let _ = trigger_sync;
 
         Ok(())
     }
@@ -125,42 +123,13 @@ impl VaultStorage {
         let contents = serde_json::to_string_pretty(&encrypted_vault)?;
         fs::write(&self.vault_path, contents)?;
 
-        // Trigger git sync if enabled and configured for PushOnChange
-        #[cfg(feature = "git")]
-        self.try_auto_sync(vault)?;
-
+        // Persistence only. Git commit/push used to happen here, which meant every save
+        // performed a blocking network round-trip *and* read `~/.securefox/config` even
+        // when the caller was operating on a different vault directory. Sync is now owned
+        // by the API's background worker and by explicit CLI commands (FR-13).
         Ok(())
     }
 
-    /// Try to auto-sync if configured
-    #[cfg(feature = "git")]
-    fn try_auto_sync(&self, _vault: &Vault) -> Result<()> {
-        use crate::config::ConfigManager;
-        use crate::git_sync::GitSync;
-
-        // Load sync config from standalone config file
-        if let Ok(config_manager) = ConfigManager::new() {
-            if let Ok(config_file) = config_manager.load() {
-                if let Some(sync_config) = config_file.sync_config {
-                    if sync_config.enabled && sync_config.mode.is_push_on_change() {
-                        // Get vault directory (parent of vault file)
-                        if let Some(vault_dir) = self.vault_path.parent() {
-                            // Try to sync, but don't fail the save operation if sync fails
-                            if let Ok(git_sync) = GitSync::init(vault_dir) {
-                                if let Err(e) =
-                                    git_sync.auto_commit_push("Auto-sync: vault updated")
-                                {
-                                    tracing::warn!("Auto-sync push failed: {}", e);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
 
     /// Load and decrypt a vault
     pub fn load(&self, password: &str) -> Result<Vault> {

@@ -46,7 +46,9 @@ tracing.workspace = true
 dirs = "5.0"
 
 [features]
-default = ["git", "keychain"]
+# `vendored-ssl` is on by default: the project ships statically linked OpenSSL and
+# every supported dev machine must be able to build without a system openssl@3.
+default = ["git", "keychain", "vendored-ssl"]
 git = ["dep:git2"]
 keychain = ["dep:keyring"]
 vendored-ssl = ["git2?/vendored-openssl", "git2?/vendored-libgit2"]

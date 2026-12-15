@@ -159,6 +159,7 @@ impl BitwardenImporter {
             secure_note: None,
             fields: None,
             reprompt: item.reprompt,
+            password_history: None,
             creation_date,
             revision_date,
         };
